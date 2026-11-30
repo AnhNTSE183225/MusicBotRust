@@ -30,14 +30,10 @@ High-performance Rust backend engine for **MusicBỏTúi** — a Discord voice m
 ```text
 MusicBot/
 ├── Cargo.toml                 # Dependencies & release profile (strip = "debuginfo", lto = "thin")
-├── .env                       # Environment profile selector (PROFILE=DEV or PROD) & secrets
+├── .env                       # Environment profile selector (DISCORD_PROFILE=DEV or PROD) & secrets
 ├── config.dev.yaml            # Development configuration
 ├── config.prod.yaml           # Production configuration
-├── build.ps1 / build.sh       # Production release build scripts (Windows / Linux)
-├── start.ps1 / start.sh       # Production runners (DEV manual / PROD systemd + Tailscale)
-├── stop.ps1 / stop.sh         # Deterministic process / service stoppers
-├── deploy/systemd/
-│   └── musicbot.service       # Linux systemd unit (journald + RUST_BACKTRACE=1)
+├── GEMINI.md                  # Links this repo to C:\GIT\TECHSTACK\VIBE_CODING_RULES.md
 └── src/
     ├── main.rs                # Entrypoint, tracing setup, panic hook, service startup
     ├── config.rs              # Profile-driven YAML + .env configuration loader
@@ -74,20 +70,21 @@ MusicBot/
 
 ---
 
-## Build, Run & Test
+## Build, Run & Test (Centralized via `C:\GIT\TECHSTACK`)
+
+Lifecycle management is centralized in `C:\GIT\TECHSTACK` (`projects.json` key: `musicbot`, aliases: `mb`, `bot`):
 
 ### Windows (PowerShell)
 ```powershell
-.\build.ps1       # Compile target\release\musicbot.exe
-.\start.ps1       # Launch release binary
-.\stop.ps1        # Stop running process cleanly
+build mb          # Compile target\release\musicbot.exe
+start mb          # Launch detached release binary + VictoriaLogs
+stop mb           # Stop running process cleanly
 ```
 
-### Linux (Bash / Pi PROD)
-```bash
-./build.sh        # Compile target/release/musicbot
-./start.sh        # Start systemd musicbot.service (+ Tailscale funnel if PROD)
-./stop.sh         # Stop service cleanly
+### Linux / Raspberry Pi Production (Cross-Compiled & Deployed via `TECHSTACK`)
+```powershell
+build mb -Linux       # Cross-compile aarch64 Linux release binary locally (cargo-zigbuild)
+deploy mb             # Build ARM64 -> verify VictoriaLogs -> swap binary -> restart systemd -> TVT
 ```
 
 ### Verification Tests

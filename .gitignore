@@ -1,13 +1,8 @@
-.agent/artifacts/
 .env
-*.md
-.agent/
-.agents/
-.cursor/
 data/
 target/
-*.pid
 Cargo.lock
-logs/
-.harness/
-!README.md
+*.db*
+*.sqlite*
+.DS_Store
+Thumbs.db
