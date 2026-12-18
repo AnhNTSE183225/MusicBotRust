@@ -81,34 +81,39 @@ pub struct StreamStrategy {
     pub label: &'static str,
     pub player_clients: Option<&'static str>,
     pub use_js_runtime: bool,
+    pub allow_remote_ejs: bool,
     pub format_spec: &'static str,
 }
 
-/// Ordered metadata strategies: let yt-dlp's built-in client chain run first (e.g. visionos),
-/// then enable JS runtime + EJS challenge solver, then explicit web/android fallbacks.
+/// Ordered metadata strategies: let yt-dlp's built-in client chain run first (local JS only when cookies are used),
+/// then allow remote EJS challenge solver download from GitHub, then explicit web/android fallbacks.
 pub const METADATA_STRATEGIES: &[StreamStrategy] = &[
     StreamStrategy {
         label: "default",
         player_clients: None,
         use_js_runtime: false,
+        allow_remote_ejs: false,
         format_spec: AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "default+ejs",
         player_clients: None,
         use_js_runtime: true,
+        allow_remote_ejs: true,
         format_spec: AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "web_safari,mweb,web+ejs",
         player_clients: Some("web_safari,mweb,web"),
         use_js_runtime: true,
+        allow_remote_ejs: true,
         format_spec: AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "android_vr,android",
         player_clients: Some("android_vr,android"),
         use_js_runtime: false,
+        allow_remote_ejs: false,
         format_spec: AUDIO_FORMAT_SPEC,
     },
 ];
@@ -119,30 +124,35 @@ pub const PIPE_STREAM_STRATEGIES: &[StreamStrategy] = &[
         label: "default",
         player_clients: None,
         use_js_runtime: false,
+        allow_remote_ejs: false,
         format_spec: AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "default+ejs",
         player_clients: None,
         use_js_runtime: true,
+        allow_remote_ejs: true,
         format_spec: AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "hls+ejs",
         player_clients: None,
         use_js_runtime: true,
+        allow_remote_ejs: true,
         format_spec: HLS_AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "web_safari,mweb,web+ejs",
         player_clients: Some("web_safari,mweb,web"),
         use_js_runtime: true,
+        allow_remote_ejs: true,
         format_spec: AUDIO_FORMAT_SPEC,
     },
     StreamStrategy {
         label: "android_vr,android",
         player_clients: Some("android_vr,android"),
         use_js_runtime: false,
+        allow_remote_ejs: false,
         format_spec: AUDIO_FORMAT_SPEC,
     },
 ];
@@ -176,18 +186,20 @@ fn detect_js_runtimes() -> &'static [&'static str] {
         .as_slice()
 }
 
-pub fn js_runtime_cli_args() -> Vec<String> {
+pub fn js_runtime_cli_args(allow_remote_ejs: bool) -> Vec<String> {
     let runtimes = detect_js_runtimes();
     if runtimes.is_empty() {
         return Vec::new();
     }
-    let mut args = Vec::with_capacity(runtimes.len() * 2 + 2);
+    let mut args = Vec::with_capacity(runtimes.len() * 2 + if allow_remote_ejs { 2 } else { 0 });
     for runtime in runtimes {
         args.push("--js-runtimes".to_string());
         args.push((*runtime).to_string());
     }
-    args.push("--remote-components".to_string());
-    args.push("ejs:github".to_string());
+    if allow_remote_ejs {
+        args.push("--remote-components".to_string());
+        args.push("ejs:github".to_string());
+    }
     args
 }
 
@@ -264,7 +276,7 @@ async fn run_ytdlp_dump_json(
         cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
     }
     if strategy.use_js_runtime || cookies_path.is_some() {
-        cmd.args(js_runtime_cli_args());
+        cmd.args(js_runtime_cli_args(strategy.allow_remote_ejs));
     }
     let output = cmd
         .arg(target)
@@ -484,6 +496,26 @@ pub async fn extract_song_metadata(
     );
 
     Ok(song)
+}
+
+/// Resolves only the direct audio stream URL and User-Agent for an existing YouTube URL,
+/// used to prefetch the upcoming queued track so transitions hit direct ffmpeg (~350ms).
+pub async fn fetch_stream_url_for_url(
+    url: &str,
+) -> Result<(String, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
+    let val = fetch_direct_metadata(url).await?;
+    let stream_url = val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "No direct stream URL returned by yt-dlp".to_string())?;
+    let user_agent = val
+        .get("http_headers")
+        .and_then(|h| h.get("User-Agent"))
+        .and_then(|u| u.as_str())
+        .map(|s| s.to_string());
+    Ok((stream_url, user_agent))
 }
 
 #[cfg(test)]

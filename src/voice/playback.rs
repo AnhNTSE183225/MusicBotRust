@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use async_trait::async_trait;
 use serenity::all::GuildId;
 use songbird::events::{Event, EventContext, EventHandler, TrackEvent};
@@ -11,6 +12,33 @@ use crate::voice::manager::VoiceManager;
 use crate::voice::stream::open_audio_stream;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+static IN_FLIGHT_PREFETCHES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn in_flight_prefetches() -> &'static Mutex<HashSet<String>> {
+    IN_FLIGHT_PREFETCHES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct PrefetchGuard(String);
+
+impl PrefetchGuard {
+    fn try_acquire(key: String) -> Option<Self> {
+        let mut set = in_flight_prefetches().lock().ok()?;
+        if set.insert(key.clone()) {
+            Some(Self(key))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = in_flight_prefetches().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
 
 impl VoiceManager {
     pub async fn enqueue_song(self: &Arc<Self>, guild_id: u64, song: Song) -> Result<(), BoxError> {
@@ -33,15 +61,34 @@ impl VoiceManager {
         songs: Vec<Song>,
     ) -> Result<usize, BoxError> {
         let count = songs.len();
+        let connected = self.is_connected(guild_id).await;
         let state_arc = self.get_or_create_state(guild_id).await;
-        let should_start = {
+        let song_to_start = {
             let mut state = state_arc.write().await;
             state.queue.extend(songs);
-            state.should_auto_start_on_enqueue()
+            if connected && state.should_auto_start_on_enqueue() {
+                state.advance_next_track()
+            } else {
+                None
+            }
         };
 
-        if should_start {
-            let _ = self.play_next(guild_id).await;
+        // Start audio buffering in the background so batch HTTP responses
+        // (AI "Add all" and playlist imports) return immediately while SSE reflects Loading -> Playing.
+        if let Some(song) = song_to_start {
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = mgr.play_song_internal(guild_id, song).await {
+                    warn!(
+                        target: "musicbot::voice",
+                        guild_id = guild_id,
+                        "[Voice] Background playback start after enqueue_batch failed: {}",
+                        e
+                    );
+                }
+            });
+        } else if connected {
+            self.prefetch_next_track(guild_id).await;
         }
         Ok(count)
     }
@@ -167,8 +214,79 @@ impl VoiceManager {
 
         self.attach_and_start_track(guild_id, &song, handler_lock, initial_bytes, container)
             .await;
+        self.prefetch_next_track(guild_id).await;
         self.check_autoqueue(guild_id).await;
         Ok(())
+    }
+
+    /// Prefetches the upcoming queued track's direct stream URL in the background while the
+    /// current song plays, so skips and auto-advance hit direct ffmpeg (~350ms).
+    pub async fn prefetch_next_track(self: &Arc<Self>, guild_id: u64) {
+        let candidate = {
+            let state_arc = self.get_or_create_state(guild_id).await;
+            let state = state_arc.read().await;
+            let next_idx = state.queue_index + 1;
+            let target = if next_idx >= 0 && (next_idx as usize) < state.queue.len() {
+                Some(&state.queue[next_idx as usize])
+            } else if state.loop_enabled && !state.queue.is_empty() {
+                Some(&state.queue[0])
+            } else {
+                None
+            };
+            target
+                .filter(|s| s.stream_url.is_none() && s.error.is_none() && !s.url.is_empty())
+                .map(|s| (s.queue_id.clone(), s.url.clone(), s.title.clone()))
+        };
+
+        let Some((queue_id, url, title)) = candidate else {
+            return;
+        };
+        let key = format!("{}:{}", guild_id, queue_id.as_deref().unwrap_or(&url));
+        let Some(guard) = PrefetchGuard::try_acquire(key) else {
+            return;
+        };
+
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let started = Instant::now();
+            match crate::services::youtube::fetch_stream_url_for_url(&url).await {
+                Ok((stream_url, user_agent)) => {
+                    let state_arc = mgr.get_or_create_state(guild_id).await;
+                    let mut state = state_arc.write().await;
+                    if let Some(entry) = state.queue.iter_mut().find(|s| {
+                        if let Some(qid) = &queue_id {
+                            s.queue_id.as_ref() == Some(qid)
+                        } else {
+                            s.url == url
+                        }
+                    }) {
+                        entry.stream_url = Some(stream_url);
+                        entry.stream_user_agent = user_agent;
+                    }
+                    info!(
+                        target: "musicbot::voice",
+                        guild_id = guild_id,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        track = %title,
+                        "[Voice] Prefetched stream URL for '{}' in {}ms",
+                        title,
+                        started.elapsed().as_millis()
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        target: "musicbot::voice",
+                        guild_id = guild_id,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        track = %title,
+                        "[Voice] Prefetch failed for '{}' (will fall back on play): {}",
+                        title,
+                        e
+                    );
+                }
+            }
+        });
     }
 
     pub async fn check_autoqueue(self: &Arc<Self>, guild_id: u64) {

@@ -395,7 +395,7 @@ pub async fn verify_cookies_live() -> CookieVerifyResult {
         .args(["-f", AUDIO_FORMAT_SPEC])
         .arg("--cookies")
         .arg(&path)
-        .args(js_runtime_cli_args())
+        .args(js_runtime_cli_args(true))
         .arg(LIVE_VERIFY_PROBE_URL)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

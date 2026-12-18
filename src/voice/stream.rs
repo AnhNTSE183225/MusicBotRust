@@ -73,7 +73,7 @@ fn spawn_ytdlp_ffmpeg_pipeline(
         ytdl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
     }
     if strategy.use_js_runtime || cookies_path.is_some() {
-        ytdl_cmd.args(js_runtime_cli_args());
+        ytdl_cmd.args(js_runtime_cli_args(strategy.allow_remote_ejs));
     }
     let mut ytdl = ytdl_cmd
         .args([
