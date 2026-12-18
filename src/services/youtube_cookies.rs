@@ -361,7 +361,7 @@ pub fn save_youtube_cookies(raw_content: &str) -> Result<YoutubeCookieStatus, St
     reset_runtime_failure();
     let status = inspect_cookies_status();
     info!(
-        target: "youtube",
+        target: "musicbot::youtube",
         cookie_count = status.cookie_count,
         state = ?status.state,
         "[YouTube] Saved {} YouTube/Google cookie(s) to {}",
@@ -424,7 +424,7 @@ pub async fn verify_cookies_live() -> CookieVerifyResult {
 
     if output.status.success() {
         record_cookie_auth_success();
-        info!(target: "youtube", "[YouTube] Live cookies verification succeeded");
+        info!(target: "musicbot::youtube", "[YouTube] Live cookies verification succeeded");
         return CookieVerifyResult {
             verified: true,
             message: "YouTube cookies verified live with yt-dlp!".to_string(),
@@ -434,7 +434,7 @@ pub async fn verify_cookies_live() -> CookieVerifyResult {
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let msg = crate::services::youtube::format_unavailable_reason(&stderr);
-    warn!(target: "youtube", "[YouTube] Live cookies verification failed: {}", stderr);
+    warn!(target: "musicbot::youtube", "[YouTube] Live cookies verification failed: {}", stderr);
     record_cookie_auth_failure(&msg);
     CookieVerifyResult {
         verified: false,

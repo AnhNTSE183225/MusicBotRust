@@ -328,7 +328,7 @@ pub async fn control_volume(
 ) -> Result<impl IntoResponse, ApiRejection> {
     let clamped = req.volume.clamp(0, 200);
     info!(
-        target: "audio_control",
+        target: "musicbot::audio_control",
         user_id = %admin.session.user.id,
         username = %admin.session.user.username,
         guild_id = admin.guild_id,

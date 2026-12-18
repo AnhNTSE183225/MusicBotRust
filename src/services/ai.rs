@@ -1,15 +1,18 @@
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use regex::Regex;
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use sqlx::SqlitePool;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 use crate::db;
 use crate::models::Song;
-use crate::services::youtube::extract_song_metadata;
+use crate::services::youtube::search_song_preview;
+
+const MAX_PARALLEL_SEARCHES: usize = 5;
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 const FALLBACK_GEMINI_MODELS: &[&str] = &[
@@ -306,7 +309,7 @@ async fn post_generate_content_with_fallback(
             }
             Ok((status, text)) => {
                 warn!(
-                    target: "ai",
+                    target: "musicbot::ai",
                     model = %model,
                     status = %status,
                     "[AI] Gemini model '{}' returned {}; trying next fallback model",
@@ -318,7 +321,7 @@ async fn post_generate_content_with_fallback(
             }
             Err(err) => {
                 warn!(
-                    target: "ai",
+                    target: "musicbot::ai",
                     model = %model,
                     "[AI] Gemini model '{}' request failed/timed out ({}); trying next fallback model",
                     model,
@@ -463,7 +466,7 @@ async fn handle_gemini_error_status(
     }
 
     warn!(
-        target: "ai",
+        target: "musicbot::ai",
         model = %model_used,
         "[AI] Key {} error {}: {}",
         db::mask_key(api_key),
@@ -487,7 +490,7 @@ async fn try_generate_queries_once(
         Ok(r) => r,
         Err(e) => {
             warn!(
-                target: "ai",
+                target: "musicbot::ai",
                 duration_ms = started.elapsed().as_millis() as u64,
                 attempt = attempt,
                 "[AI] Request failed with key {}: {}",
@@ -505,7 +508,7 @@ async fn try_generate_queries_once(
     }
 
     info!(
-        target: "ai",
+        target: "musicbot::ai",
         duration_ms = duration_ms,
         attempt = attempt,
         model = %model_used,
@@ -539,29 +542,73 @@ pub async fn generate_search_queries(
     Ok(vec![prompt.to_string()])
 }
 
+fn collect_unique_songs(
+    results: Vec<(usize, Option<Song>)>,
+    max_count: usize,
+    recent_titles: &HashSet<String>,
+) -> Vec<Song> {
+    let mut ordered = results;
+    ordered.sort_by_key(|(idx, _)| *idx);
+
+    let mut songs = Vec::with_capacity(max_count);
+    let mut seen_titles = recent_titles.clone();
+    for (_, maybe_song) in ordered {
+        if songs.len() >= max_count {
+            break;
+        }
+        if let Some(song) = maybe_song {
+            let norm = song.title.to_lowercase().trim().to_string();
+            if seen_titles.insert(norm) {
+                songs.push(song);
+            }
+        }
+    }
+    songs
+}
+
 pub async fn search_songs(
     queries: &[String],
     max_count: usize,
     recent_titles: &HashSet<String>,
 ) -> Vec<Song> {
-    let mut songs = Vec::new();
-    let mut seen_titles = recent_titles.clone();
+    let started = Instant::now();
+    if queries.is_empty() || max_count == 0 {
+        return Vec::new();
+    }
 
-    for query in queries {
-        if songs.len() >= max_count {
-            break;
-        }
+    // Limit candidate fetch to max_count + small buffer to avoid unnecessary yt-dlp spawns
+    let candidate_limit = (max_count + 2).min(queries.len());
+    let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_SEARCHES));
+    let mut join_set = JoinSet::new();
 
-        if let Ok(song) = extract_song_metadata(query, None, Some("AI Assistant".to_string()), None).await {
-            let norm = song.title.to_lowercase().trim().to_string();
-            if !seen_titles.contains(&norm) {
-                seen_titles.insert(norm);
-                songs.push(song);
-            }
+    for (idx, query) in queries.iter().take(candidate_limit).enumerate() {
+        let q = query.clone();
+        let sem = semaphore.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let song = search_song_preview(&q, Some("AI Assistant".to_string())).await.ok();
+            Some((idx, song))
+        });
+    }
+
+    let mut results = Vec::with_capacity(candidate_limit);
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(Some(item)) = joined {
+            results.push(item);
         }
     }
 
-    info!("[AI] Searched and resolved {} candidate songs", songs.len());
+    let songs = collect_unique_songs(results, max_count, recent_titles);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    info!(
+        target: "musicbot::ai",
+        duration_ms = duration_ms,
+        candidates_queried = candidate_limit,
+        resolved = songs.len(),
+        "[AI] Searched and resolved {} candidate songs in {}ms (parallel preview)",
+        songs.len(),
+        duration_ms
+    );
     songs
 }
 

@@ -83,7 +83,7 @@ impl VoiceManager {
 
     async fn record_stream_failure(&self, guild_id: u64, song: &Song) -> BoxError {
         error!(
-            target: "voice",
+            target: "musicbot::voice",
             guild_id = guild_id,
             track = %song.title,
             url = %song.url,

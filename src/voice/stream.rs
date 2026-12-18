@@ -136,7 +136,7 @@ async fn try_direct_stream(
 
     if !bytes.is_empty() {
         info!(
-            target: "voice",
+            target: "musicbot::voice",
             guild_id = guild_id,
             duration_ms = elapsed_ms,
             bytes = bytes.len(),
@@ -152,7 +152,7 @@ async fn try_direct_stream(
 
     drop(container);
     warn!(
-        target: "voice",
+        target: "musicbot::voice",
         guild_id = guild_id,
         duration_ms = elapsed_ms,
         track = %song.title,
@@ -175,7 +175,7 @@ async fn try_ytdlp_pipe_strategy(
 
     if !bytes.is_empty() {
         info!(
-            target: "voice",
+            target: "musicbot::voice",
             guild_id = guild_id,
             duration_ms = elapsed_ms,
             bytes = bytes.len(),
@@ -193,7 +193,7 @@ async fn try_ytdlp_pipe_strategy(
 
     drop(container);
     warn!(
-        target: "voice",
+        target: "musicbot::voice",
         guild_id = guild_id,
         duration_ms = elapsed_ms,
         client = label,

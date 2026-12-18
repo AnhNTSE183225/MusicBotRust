@@ -129,7 +129,7 @@ impl FromRequestParts<AppState> for GlobalAdmin {
 
         if !is_global_admin(state, &session.user.id) {
             warn!(
-                target: "auth_audit",
+                target: "musicbot::auth_audit",
                 user_id = %session.user.id,
                 username = %session.user.username,
                 path = %parts.uri.path(),
@@ -183,7 +183,7 @@ impl FromRequestParts<AppState> for GuildAdmin {
 
         if !is_guild_admin(state, &session, guild_id) {
             warn!(
-                target: "auth_audit",
+                target: "musicbot::auth_audit",
                 user_id = %session.user.id,
                 username = %session.user.username,
                 guild_id = guild_id,

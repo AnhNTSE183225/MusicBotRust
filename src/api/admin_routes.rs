@@ -47,7 +47,7 @@ pub async fn upload_youtube_cookies(
     })?;
 
     info!(
-        target: "auth_audit",
+        target: "musicbot::auth_audit",
         user_id = %admin.user.id,
         username = %admin.user.username,
         cookie_count = saved_status.cookie_count,
@@ -76,7 +76,7 @@ pub async fn verify_youtube_cookies(
     GlobalAdmin(admin): GlobalAdmin,
 ) -> Result<impl IntoResponse, ApiRejection> {
     info!(
-        target: "auth_audit",
+        target: "musicbot::auth_audit",
         user_id = %admin.user.id,
         username = %admin.user.username,
         "[Admin] Triggered live YouTube cookies verification by {}",
@@ -97,7 +97,7 @@ pub async fn delete_youtube_cookies(
     })?;
 
     info!(
-        target: "auth_audit",
+        target: "musicbot::auth_audit",
         user_id = %admin.user.id,
         username = %admin.user.username,
         "[Admin] Cleared YouTube cookies by {}",

@@ -123,7 +123,7 @@ async fn track_request_latency(req: Request, next: Next) -> Response {
 
     if duration_ms >= 1000 {
         warn!(
-            target: "http_latency",
+            target: "musicbot::http_latency",
             method = %method,
             path = %path,
             status = status,
@@ -136,7 +136,7 @@ async fn track_request_latency(req: Request, next: Next) -> Response {
         );
     } else {
         info!(
-            target: "http_latency",
+            target: "musicbot::http_latency",
             method = %method,
             path = %path,
             status = status,

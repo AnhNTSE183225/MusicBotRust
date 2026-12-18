@@ -239,7 +239,7 @@ pub async fn remove_gemini_key(
     }
 
     info!(
-        target: "auth_audit",
+        target: "musicbot::auth_audit",
         user_id = %admin.user.id,
         username = %admin.user.username,
         key_id = key_id,

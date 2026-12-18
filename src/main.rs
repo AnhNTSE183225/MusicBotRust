@@ -200,7 +200,7 @@ fn install_panic_hook() {
 
         let backtrace = std::backtrace::Backtrace::force_capture();
         error!(
-            target: "panic",
+            target: "musicbot::panic",
             location = %location,
             payload = %payload,
             backtrace = %backtrace,
