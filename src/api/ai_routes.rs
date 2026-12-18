@@ -189,6 +189,18 @@ pub async fn contribute_gemini_key(
     }
 
     let probe = crate::services::ai::verify_gemini_api_key(&state.http_client, key).await;
+    if probe.status == "invalid" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": probe.message })),
+        ));
+    }
+    if probe.status == "error" {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "detail": probe.message })),
+        ));
+    }
     let is_active = probe.status == "healthy" || probe.status == "quota_exceeded";
 
     let key_id = db::add_gemini_key(

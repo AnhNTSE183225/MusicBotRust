@@ -1,4 +1,5 @@
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Instant;
 use regex::Regex;
 use tokio::process::Command;
@@ -59,26 +60,171 @@ pub fn format_unavailable_reason(raw_err: &str) -> String {
 }
 
 pub const AUDIO_FORMAT_SPEC: &str = "ba[acodec=opus]/ba[ext=m4a]/ba/bestaudio/best";
-pub const PRIMARY_PLAYER_CLIENT: &str = "android";
-pub const FALLBACK_PLAYER_CLIENTS: &str = "android_vr,mweb,web";
-/// Distinct client strategies tried sequentially when opening a stream yields 0 bytes (e.g. HTTP 403).
-pub const PIPE_CLIENT_STRATEGIES: &[Option<&str>] = &[
-    Some("android,mweb,web"),
-    None, // yt-dlp built-in default client chain
-    Some("tv,mweb,web"),
+pub const HLS_AUDIO_FORMAT_SPEC: &str = "ba[protocol^=m3u8]/ba[ext=m4a]/ba/bestaudio/best";
+
+#[derive(Debug, Clone, Copy)]
+pub struct StreamStrategy {
+    pub label: &'static str,
+    pub player_clients: Option<&'static str>,
+    pub use_js_runtime: bool,
+    pub format_spec: &'static str,
+}
+
+/// Ordered metadata strategies: let yt-dlp's built-in client chain run first (e.g. visionos),
+/// then enable JS runtime + EJS challenge solver, then explicit web/android fallbacks.
+pub const METADATA_STRATEGIES: &[StreamStrategy] = &[
+    StreamStrategy {
+        label: "default",
+        player_clients: None,
+        use_js_runtime: false,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "default+ejs",
+        player_clients: None,
+        use_js_runtime: true,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "web_safari,mweb,web+ejs",
+        player_clients: Some("web_safari,mweb,web"),
+        use_js_runtime: true,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "android_vr,android",
+        player_clients: Some("android_vr,android"),
+        use_js_runtime: false,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
 ];
+
+/// Ordered yt-dlp pipe strategies tried sequentially when direct ffmpeg fails (e.g. HTTP 403 / SABR).
+pub const PIPE_STREAM_STRATEGIES: &[StreamStrategy] = &[
+    StreamStrategy {
+        label: "default",
+        player_clients: None,
+        use_js_runtime: false,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "default+ejs",
+        player_clients: None,
+        use_js_runtime: true,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "hls+ejs",
+        player_clients: None,
+        use_js_runtime: true,
+        format_spec: HLS_AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "web_safari,mweb,web+ejs",
+        player_clients: Some("web_safari,mweb,web"),
+        use_js_runtime: true,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+    StreamStrategy {
+        label: "android_vr,android",
+        player_clients: Some("android_vr,android"),
+        use_js_runtime: false,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
+];
+
+static DETECTED_JS_RUNTIMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+fn detect_js_runtimes() -> &'static [&'static str] {
+    DETECTED_JS_RUNTIMES
+        .get_or_init(|| {
+            const CANDIDATES: &[(&str, &str)] = &[
+                ("deno", "deno"),
+                ("node", "node"),
+                ("bun", "bun"),
+                ("quickjs", "qjs"),
+            ];
+            let mut found = Vec::new();
+            for &(runtime_name, bin) in CANDIDATES {
+                let ok = std::process::Command::new(bin)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    found.push(runtime_name);
+                }
+            }
+            found
+        })
+        .as_slice()
+}
+
+pub fn js_runtime_cli_args() -> Vec<String> {
+    let runtimes = detect_js_runtimes();
+    if runtimes.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::with_capacity(runtimes.len() * 2 + 2);
+    for runtime in runtimes {
+        args.push("--js-runtimes".to_string());
+        args.push((*runtime).to_string());
+    }
+    args.push("--remote-components".to_string());
+    args.push("ejs:github".to_string());
+    args
+}
+
+pub fn log_ytdlp_runtime_diagnostics() {
+    let runtimes = detect_js_runtimes();
+    match std::process::Command::new("yt-dlp")
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            info!(
+                target: "youtube",
+                ytdlp_version = %ver,
+                js_runtimes = ?runtimes,
+                "[YouTube] yt-dlp {} ready (JS runtimes: {:?})",
+                ver,
+                runtimes
+            );
+            if runtimes.is_empty() {
+                warn!(
+                    target: "youtube",
+                    "[YouTube] No JS runtime (deno/node/bun/qjs) detected on PATH; YouTube EJS challenge fallbacks may fail with HTTP 403"
+                );
+            }
+        }
+        _ => {
+            warn!(
+                target: "youtube",
+                "[YouTube] yt-dlp executable not found or failed --version check on PATH"
+            );
+        }
+    }
+}
 
 async fn run_ytdlp_dump_json(
     target: &str,
-    player_client: &str,
+    strategy: &StreamStrategy,
 ) -> Result<std::process::Output, Box<dyn std::error::Error + Send + Sync>> {
-    let extractor_arg = format!("youtube:player_client={}", player_client);
-    let output = Command::new("yt-dlp")
-        .arg("--dump-json")
-        .arg("--no-playlist")
-        .arg("--no-warnings")
-        .args(["-f", AUDIO_FORMAT_SPEC])
-        .args(["--extractor-args", &extractor_arg])
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(["--dump-json", "--no-playlist", "--no-warnings", "--force-ipv4"])
+        .args(["-f", strategy.format_spec]);
+    if let Some(clients) = strategy.player_clients {
+        cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
+    }
+    if strategy.use_js_runtime {
+        cmd.args(js_runtime_cli_args());
+    }
+    let output = cmd
         .arg(target)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -91,55 +237,42 @@ async fn fetch_direct_metadata(
     target: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let started = Instant::now();
-    // Use fast single-client android first (avoids android_vr 403s); fall back to android_vr,mweb,web on failure.
-    let mut client_used = PRIMARY_PLAYER_CLIENT;
-    let mut output = run_ytdlp_dump_json(target, client_used).await?;
+    let mut last_err = String::new();
 
-    if !output.status.success() {
-        let primary_err = String::from_utf8_lossy(&output.stderr);
-        warn!(
-            target: "youtube",
-            duration_ms = started.elapsed().as_millis() as u64,
-            query = %target,
-            client = client_used,
-            "[YouTube] {} client failed, retrying with fallback clients: {}",
-            client_used,
-            primary_err.trim()
-        );
-        client_used = FALLBACK_PLAYER_CLIENTS;
-        output = run_ytdlp_dump_json(target, client_used).await?;
-    }
+    for strategy in METADATA_STRATEGIES {
+        let output = run_ytdlp_dump_json(target, strategy).await?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if output.status.success() {
+            let json_str = String::from_utf8_lossy(&output.stdout);
+            let val: serde_json::Value = serde_json::from_str(&json_str)?;
+            let has_stream_url = val.get("url").and_then(|v| v.as_str()).is_some();
+            info!(
+                target: "youtube",
+                duration_ms = duration_ms,
+                client = strategy.label,
+                has_stream_url = has_stream_url,
+                query = %target,
+                "[YouTube] Extracted direct metadata in {}ms (strategy={}, cached_stream={})",
+                duration_ms,
+                strategy.label,
+                has_stream_url
+            );
+            return Ok(val);
+        }
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+        last_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         warn!(
             target: "youtube",
             duration_ms = duration_ms,
             query = %target,
-            client = client_used,
-            "[YouTube] yt-dlp direct metadata failed ({}ms): {}",
-            duration_ms,
-            err.trim()
+            client = strategy.label,
+            "[YouTube] Metadata strategy '{}' failed, trying next fallback: {}",
+            strategy.label,
+            last_err
         );
-        return Err(format_unavailable_reason(&err).into());
     }
 
-    let json_str = String::from_utf8_lossy(&output.stdout);
-    let val: serde_json::Value = serde_json::from_str(&json_str)?;
-    let has_stream_url = val.get("url").and_then(|v| v.as_str()).is_some();
-    info!(
-        target: "youtube",
-        duration_ms = duration_ms,
-        client = client_used,
-        has_stream_url = has_stream_url,
-        query = %target,
-        "[YouTube] Extracted direct metadata in {}ms (client={}, cached_stream={})",
-        duration_ms,
-        client_used,
-        has_stream_url
-    );
-    Ok(val)
+    Err(format_unavailable_reason(&last_err).into())
 }
 
 async fn search_yt_music(query: &str) -> Option<String> {

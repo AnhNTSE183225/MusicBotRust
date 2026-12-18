@@ -11,8 +11,16 @@ use crate::db;
 use crate::models::Song;
 use crate::services::youtube::extract_song_metadata;
 
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.8-flash";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+const FALLBACK_GEMINI_MODELS: &[&str] = &[
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+];
 const MODEL_OVERRIDE_TTL: Duration = Duration::from_secs(6 * 3600);
+const GEMINI_GENERATE_TIMEOUT: Duration = Duration::from_secs(15);
+const GEMINI_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 static CONFIGURED_MODEL: OnceLock<String> = OnceLock::new();
 static RESOLVED_MODEL_CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
@@ -190,7 +198,7 @@ async fn discover_replacement_model(
         api_key
     );
 
-    if let Ok(resp) = client.get(&list_url).send().await {
+    if let Ok(resp) = client.get(&list_url).timeout(GEMINI_LIST_TIMEOUT).send().await {
         if resp.status().is_success() {
             if let Ok(json_val) = resp.json::<serde_json::Value>().await {
                 if let Some(selected) = select_best_gemini_model(&json_val, Some(failed_model), hint.as_deref()) {
@@ -203,6 +211,28 @@ async fn discover_replacement_model(
     hint
 }
 
+fn is_model_failover_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 404 | 500 | 502 | 503 | 504)
+}
+
+fn is_key_auth_failure(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 400 | 401 | 403)
+}
+
+fn build_model_candidate_chain(primary: &str) -> Vec<String> {
+    let mut chain = Vec::with_capacity(FALLBACK_GEMINI_MODELS.len() + 1);
+    let primary_norm = normalize_model_name(primary);
+    if !primary_norm.is_empty() {
+        chain.push(primary_norm);
+    }
+    for &fallback in FALLBACK_GEMINI_MODELS {
+        if !chain.iter().any(|m| m == fallback) {
+            chain.push(fallback.to_string());
+        }
+    }
+    chain
+}
+
 async fn post_generate_content(
     client: &Client,
     api_key: &str,
@@ -213,58 +243,144 @@ async fn post_generate_content(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
         model, api_key
     );
-    let res = client.post(&url).json(body).send().await?;
+    let res = client
+        .post(&url)
+        .timeout(GEMINI_GENERATE_TIMEOUT)
+        .json(body)
+        .send()
+        .await?;
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     Ok((status, text))
 }
 
-/// Calls Gemini `generateContent` using the configured/cached model, and on HTTP 404
-/// automatically discovers a live replacement model via `/v1beta/models` and retries once.
+async fn maybe_append_404_replacement(
+    client: &Client,
+    api_key: &str,
+    model: &str,
+    status: StatusCode,
+    err_body: &str,
+    candidates: &mut Vec<String>,
+) {
+    if status != StatusCode::NOT_FOUND {
+        return;
+    }
+    if let Some(discovered) = discover_replacement_model(client, api_key, model, err_body).await {
+        if !candidates.iter().any(|c| c == &discovered) {
+            candidates.push(discovered);
+        }
+    }
+}
+
+/// Calls Gemini `generateContent` using the active model, failing over across stable
+/// fallback models (and `/v1beta/models` discovery on 404) whenever a model returns
+/// 404, 5xx high-demand overload, or times out.
 async fn post_generate_content_with_fallback(
     client: &Client,
     api_key: &str,
     body: &serde_json::Value,
 ) -> Result<(StatusCode, String, String), reqwest::Error> {
-    let model = get_active_model().await;
-    let (status, text) = post_generate_content(client, api_key, &model, body).await?;
-    if status != StatusCode::NOT_FOUND {
-        return Ok((status, text, model));
+    let primary = get_active_model().await;
+    let mut candidates = build_model_candidate_chain(&primary);
+    let mut tried = HashSet::new();
+    let mut last_result: Option<(StatusCode, String, String)> = None;
+    let mut last_err: Option<reqwest::Error> = None;
+
+    let mut idx = 0;
+    while idx < candidates.len() {
+        let model = candidates[idx].clone();
+        idx += 1;
+        if !tried.insert(model.clone()) {
+            continue;
+        }
+
+        match post_generate_content(client, api_key, &model, body).await {
+            Ok((status, text)) if status.is_success() => {
+                if model != primary {
+                    cache_resolved_model(&model).await;
+                }
+                return Ok((status, text, model));
+            }
+            Ok((status, text)) if !is_model_failover_status(status) => {
+                return Ok((status, text, model));
+            }
+            Ok((status, text)) => {
+                warn!(
+                    target: "ai",
+                    model = %model,
+                    status = %status,
+                    "[AI] Gemini model '{}' returned {}; trying next fallback model",
+                    model,
+                    status
+                );
+                maybe_append_404_replacement(client, api_key, &model, status, &text, &mut candidates).await;
+                last_result = Some((status, text, model));
+            }
+            Err(err) => {
+                warn!(
+                    target: "ai",
+                    model = %model,
+                    "[AI] Gemini model '{}' request failed/timed out ({}); trying next fallback model",
+                    model,
+                    err
+                );
+                last_err = Some(err);
+            }
+        }
     }
 
-    if let Some(replacement) = discover_replacement_model(client, api_key, &model, &text).await {
-        warn!(
-            target: "ai",
-            deprecated_model = %model,
-            replacement_model = %replacement,
-            "[AI] Gemini model '{}' returned 404; auto-switching to '{}' and retrying",
-            model,
-            replacement
-        );
-        cache_resolved_model(&replacement).await;
-        let (retry_status, retry_text) = post_generate_content(client, api_key, &replacement, body).await?;
-        return Ok((retry_status, retry_text, replacement));
+    if let Some(res) = last_result {
+        return Ok(res);
     }
+    Err(last_err.expect("at least one candidate model is always attempted"))
+}
 
-    Ok((status, text, model))
+async fn verify_key_via_model_registry(client: &Client, api_key: &str) -> KeyVerificationResult {
+    let list_url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
+        api_key
+    );
+    match client.get(&list_url).timeout(GEMINI_LIST_TIMEOUT).send().await {
+        Ok(resp) if resp.status().is_success() => KeyVerificationResult {
+            status: "healthy".to_string(),
+            message: "Key authenticated (models temporarily busy; verified via Gemini registry)".to_string(),
+            retry_delay: 0.0,
+        },
+        Ok(resp) if is_key_auth_failure(resp.status()) => {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            KeyVerificationResult {
+                status: "invalid".to_string(),
+                message: format!("Invalid key (HTTP {}): {}", status, err_text),
+                retry_delay: 0.0,
+            }
+        }
+        Ok(resp) => KeyVerificationResult {
+            status: "error".to_string(),
+            message: format!("Gemini API temporarily unavailable (HTTP {})", resp.status()),
+            retry_delay: 0.0,
+        },
+        Err(e) => KeyVerificationResult {
+            status: "error".to_string(),
+            message: format!("Connection error: {}", e),
+            retry_delay: 0.0,
+        },
+    }
 }
 
 pub async fn verify_gemini_api_key(client: &Client, api_key: &str) -> KeyVerificationResult {
     let body = json!({
         "contents": [{
-            "parts": [{ "text": "ping" }]
-        }]
+            "parts": [{ "text": "Reply with OK" }]
+        }],
+        "generationConfig": {
+            "maxOutputTokens": 16
+        }
     });
 
     let (status, err_text, model_used) = match post_generate_content_with_fallback(client, api_key, &body).await {
         Ok(r) => r,
-        Err(e) => {
-            return KeyVerificationResult {
-                status: "error".to_string(),
-                message: format!("Connection error: {}", e),
-                retry_delay: 0.0,
-            }
-        }
+        Err(_) => return verify_key_via_model_registry(client, api_key).await,
     };
 
     if status.is_success() {
@@ -279,12 +395,14 @@ pub async fn verify_gemini_api_key(client: &Client, api_key: &str) -> KeyVerific
             message: "Quota exceeded for this key".to_string(),
             retry_delay: 3600.0,
         }
-    } else {
+    } else if is_key_auth_failure(status) {
         KeyVerificationResult {
             status: "invalid".to_string(),
             message: format!("Invalid key (HTTP {}): {}", status, err_text),
             retry_delay: 0.0,
         }
+    } else {
+        verify_key_via_model_registry(client, api_key).await
     }
 }
 
@@ -297,7 +415,10 @@ fn build_dj_prompt_body(prompt: &str, count: usize) -> serde_json::Value {
                     { "text": format!("{}\nUser prompt: {}\nNumber of songs needed: {}", system_instruction, prompt, count) }
                 ]
             }
-        ]
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json"
+        }
     })
 }
 
@@ -493,5 +614,79 @@ mod tests {
         // Future deprecation: if gemini-3.8-flash ever returns 404, falls back cleanly to gemini-3.8-flash-lite
         let next = select_best_gemini_model(&payload, Some("gemini-3.8-flash"), None);
         assert_eq!(next.as_deref(), Some("gemini-3.8-flash-lite"));
+    }
+
+    #[test]
+    fn classifies_503_as_failover_not_invalid_key() {
+        assert!(is_model_failover_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_model_failover_status(StatusCode::NOT_FOUND));
+        assert!(!is_model_failover_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!is_key_auth_failure(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_key_auth_failure(StatusCode::BAD_REQUEST));
+        assert!(is_key_auth_failure(StatusCode::UNAUTHORIZED));
+        assert!(is_key_auth_failure(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn builds_deduplicated_model_candidate_chain() {
+        let chain = build_model_candidate_chain("gemini-3.8-flash");
+        assert_eq!(chain[0], "gemini-3.8-flash");
+        assert!(chain.contains(&"gemini-3.5-flash-lite".to_string()));
+
+        let dedup = build_model_candidate_chain("gemini-3.5-flash-lite");
+        assert_eq!(dedup[0], "gemini-3.5-flash-lite");
+        assert_eq!(
+            dedup.iter().filter(|m| m.as_str() == "gemini-3.5-flash-lite").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Live network test using data/gemini_keys.txt"]
+    async fn live_verifies_key_and_generates_song_queries_from_keys_file() {
+        let raw = std::fs::read_to_string("data/gemini_keys.txt")
+            .expect("data/gemini_keys.txt must exist for live test");
+        let key = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .expect("at least one key in data/gemini_keys.txt");
+
+        let client = Client::new();
+        let probe = verify_gemini_api_key(&client, key).await;
+        println!(
+            "VERIFIED GEMINI KEY: status={} message={}",
+            probe.status, probe.message
+        );
+        assert_eq!(
+            probe.status, "healthy",
+            "expected healthy key verification, got: {}",
+            probe.message
+        );
+
+        let pool = db::init_db("sqlite::memory:").await.expect("in-memory db");
+        db::add_gemini_key(
+            &pool,
+            key,
+            "test-user",
+            "tester",
+            None,
+            &probe.status,
+            &probe.message,
+            probe.retry_delay,
+            true,
+        )
+        .await
+        .expect("insert key");
+
+        let queries = generate_search_queries(&client, &pool, "chill late night lofi", 5)
+            .await
+            .expect("generate_search_queries");
+        println!("VERIFIED AI SUGGESTIONS ({}): {:?}", queries.len(), queries);
+        assert!(
+            queries.len() >= 3,
+            "expected multiple AI song suggestions, got {:?}",
+            queries
+        );
     }
 }

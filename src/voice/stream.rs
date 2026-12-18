@@ -5,9 +5,12 @@ use songbird::input::ChildContainer;
 use tracing::{info, warn};
 
 use crate::models::Song;
+use crate::services::youtube::{js_runtime_cli_args, StreamStrategy, PIPE_STREAM_STRATEGIES};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type PrebufferedStream = (Vec<u8>, ChildContainer);
+
+const BROWSER_HTTP_HEADERS: &str = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-us,en;q=0.5\r\nSec-Fetch-Mode: navigate\r\n";
 
 fn spawn_direct_ffmpeg(stream_url: &str, user_agent: Option<&str>) -> Result<ChildContainer, BoxError> {
     let mut cmd = Command::new("ffmpeg");
@@ -18,8 +21,12 @@ fn spawn_direct_ffmpeg(stream_url: &str, user_agent: Option<&str>) -> Result<Chi
         "1",
         "-reconnect_streamed",
         "1",
+        "-reconnect_on_http_error",
+        "4xx,5xx",
         "-reconnect_delay_max",
         "5",
+        "-headers",
+        BROWSER_HTTP_HEADERS,
     ]);
     if let Some(ua) = user_agent {
         cmd.args(["-user_agent", ua]);
@@ -45,18 +52,29 @@ fn spawn_direct_ffmpeg(stream_url: &str, user_agent: Option<&str>) -> Result<Chi
 
 fn spawn_ytdlp_ffmpeg_pipeline(
     song_url: &str,
-    player_clients: Option<&str>,
+    strategy: &StreamStrategy,
 ) -> Result<ChildContainer, BoxError> {
     let mut ytdl_cmd = Command::new("yt-dlp");
-    if let Some(clients) = player_clients {
+    ytdl_cmd.args([
+        "--no-playlist",
+        "--force-ipv4",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
+    ]);
+    if let Some(clients) = strategy.player_clients {
         ytdl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
+    }
+    if strategy.use_js_runtime {
+        ytdl_cmd.args(js_runtime_cli_args());
     }
     let mut ytdl = ytdl_cmd
         .args([
             "-o",
             "-",
             "-f",
-            crate::services::youtube::AUDIO_FORMAT_SPEC,
+            strategy.format_spec,
             "--no-warnings",
             song_url,
         ])
@@ -141,9 +159,9 @@ async fn try_direct_stream(
 async fn try_ytdlp_pipe_strategy(
     guild_id: u64,
     song: &Song,
-    strategy: Option<&str>,
+    strategy: &StreamStrategy,
 ) -> Result<Option<PrebufferedStream>, BoxError> {
-    let label = strategy.unwrap_or("default");
+    let label = strategy.label;
     let started = Instant::now();
     let pipe_container = spawn_ytdlp_ffmpeg_pipeline(&song.url, strategy)?;
     let (bytes, container) = prebuffer_audio(pipe_container).await?;
@@ -158,7 +176,7 @@ async fn try_ytdlp_pipe_strategy(
             mode = "ytdlp_pipe",
             client = label,
             track = %song.title,
-            "[Voice] Pre-buffered '{}' via yt-dlp pipe [client={}] ({} bytes in {}ms)",
+            "[Voice] Pre-buffered '{}' via yt-dlp pipe [strategy={}] ({} bytes in {}ms)",
             song.title,
             label,
             bytes.len(),
@@ -174,14 +192,14 @@ async fn try_ytdlp_pipe_strategy(
         duration_ms = elapsed_ms,
         client = label,
         track = %song.title,
-        "[Voice] yt-dlp pipe [client={}] yielded 0 bytes for '{}', trying next fallback",
+        "[Voice] yt-dlp pipe [strategy={}] yielded 0 bytes for '{}', trying next fallback",
         label,
         song.title
     );
     Ok(None)
 }
 
-/// Attempts cached direct ffmpeg playback first, then iterates through yt-dlp pipe client
+/// Attempts cached direct ffmpeg playback first, then iterates through yt-dlp pipe
 /// strategies whenever a stream yields 0 bytes (e.g. HTTP 403 Forbidden or expired URL).
 pub async fn open_audio_stream(
     guild_id: u64,
@@ -193,11 +211,44 @@ pub async fn open_audio_stream(
         }
     }
 
-    for strategy in crate::services::youtube::PIPE_CLIENT_STRATEGIES {
-        if let Some(stream) = try_ytdlp_pipe_strategy(guild_id, song, *strategy).await? {
+    for strategy in PIPE_STREAM_STRATEGIES {
+        if let Some(stream) = try_ytdlp_pipe_strategy(guild_id, song, strategy).await? {
             return Ok(Some(stream));
         }
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::youtube::extract_song_metadata;
+
+    #[tokio::test]
+    #[ignore = "Live network test against YouTube for GitHub issue #1 tracks"]
+    async fn live_streams_issue_1_tracks_without_403() -> Result<(), BoxError> {
+        let urls = [
+            "https://www.youtube.com/watch?v=IrpAOQT-JqA",
+            "https://www.youtube.com/watch?v=7IgvTSmRmr4",
+        ];
+
+        for url in urls {
+            let song = extract_song_metadata(url, None, None, None).await?;
+            let stream = open_audio_stream(0, &song)
+                .await?
+                .ok_or_else(|| format!("open_audio_stream yielded 0 bytes for {}", url))?;
+            assert!(
+                !stream.0.is_empty(),
+                "expected non-empty prebuffered PCM audio for {}",
+                song.title
+            );
+            println!(
+                "VERIFIED STREAM OK: '{}' -> {} prebuffered PCM bytes",
+                song.title,
+                stream.0.len()
+            );
+        }
+        Ok(())
+    }
 }

@@ -77,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Active Discord Profile: {}", config.discord_profile);
     info!("Log Level: {}", config.log_level);
     info!("API Listening on {}:{}", config.host, config.port);
+    crate::services::youtube::log_ytdlp_runtime_diagnostics();
 
     // 3. Initialize SQLite Database
     let pool = db::init_db(&config.database_url).await?;

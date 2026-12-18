@@ -155,7 +155,7 @@ fn resolve_ai_model(yaml_config: Option<&YamlConfig>) -> String {
         .or_else(|| yaml_config.and_then(|y| y.ai.as_ref()).and_then(|a| a.model.clone()))
         .map(|m| m.trim().trim_start_matches("models/").to_string())
         .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "gemini-3.8-flash".to_string())
+        .unwrap_or_else(|| crate::services::ai::DEFAULT_GEMINI_MODEL.to_string())
 }
 
 impl AppConfig {
