@@ -43,7 +43,7 @@ pub fn extract_video_id(url: &str) -> Option<String> {
     if trimmed.len() == 11 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Some(trimmed.to_string());
     }
-    let re = regex::Regex::new(r"(?:v=|/|youtu\.be/|embed/|shorts/)([0-9A-Za-z_-]{11})(?:[&?/\b]|$)").ok()?;
+    let re = regex::Regex::new(r"(?:v=|/|youtu\.be/|embed/|shorts/)([0-9A-Za-z_-]{11})(?:[&?/]|\b|$)").ok()?;
     re.captures(trimmed).and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
 }
 

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -246,19 +245,6 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<(), s
     Ok(())
 }
 
-#[allow(dead_code)]
-pub async fn get_user_avatar(pool: &SqlitePool, user_id: &str) -> Option<String> {
-    let row = sqlx::query("SELECT user_data FROM sessions WHERE user_id = ? ORDER BY last_active DESC LIMIT 1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .ok()??;
-
-    let user_data: String = row.get("user_data");
-    let user: DiscordUser = serde_json::from_str(&user_data).ok()?;
-    user.avatar.map(|av| format!("https://cdn.discordapp.com/avatars/{}/{}.png?size=64", user.id, av))
-}
-
 // ---------------------------------------------------------------------------
 // Gemini Keys
 // ---------------------------------------------------------------------------
@@ -390,29 +376,6 @@ pub async fn mark_gemini_key_cooldown(pool: &SqlitePool, key: &str, cooldown_sec
 // ---------------------------------------------------------------------------
 // Auto-Queue configs
 // ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-pub async fn load_all_autoqueue_configs(pool: &SqlitePool) -> HashMap<String, AIAutoQueueConfig> {
-    let mut map = HashMap::new();
-    let rows = sqlx::query("SELECT guild_id, prompt, count, threshold, set_by_name, set_by_avatar FROM guild_autoqueue_config")
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-
-    for r in rows {
-        let gid: String = r.get("guild_id");
-        let cfg = AIAutoQueueConfig {
-            enabled: false, // Default to disabled on start
-            prompt: r.get("prompt"),
-            count: r.get("count"),
-            threshold: r.get("threshold"),
-            set_by_name: r.get("set_by_name"),
-            set_by_avatar: r.get("set_by_avatar"),
-        };
-        map.insert(gid, cfg);
-    }
-    map
-}
 
 pub async fn save_autoqueue_config(pool: &SqlitePool, guild_id: &str, cfg: &AIAutoQueueConfig) -> Result<(), sqlx::Error> {
     let now = now_sec();

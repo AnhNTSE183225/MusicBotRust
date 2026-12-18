@@ -288,98 +288,130 @@ pub async fn verify_gemini_api_key(client: &Client, api_key: &str) -> KeyVerific
     }
 }
 
+fn build_dj_prompt_body(prompt: &str, count: usize) -> serde_json::Value {
+    let system_instruction = "You are a music DJ assistant. Generate a diverse list of distinct, real, high-quality songs matching the user's prompt or vibe. Return ONLY a raw JSON array of strings, where each string is in format 'Artist - Song Title'. Do not include markdown codeblocks or explanation.";
+    json!({
+        "contents": [
+            {
+                "parts": [
+                    { "text": format!("{}\nUser prompt: {}\nNumber of songs needed: {}", system_instruction, prompt, count) }
+                ]
+            }
+        ]
+    })
+}
+
+fn parse_queries_from_gemini_response(resp_text: &str) -> Result<Option<Vec<String>>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(resp_text)?;
+    let Some(text) = val
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.get(0))
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
+    else {
+        return Ok(None);
+    };
+
+    let clean = text
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let queries = serde_json::from_str::<Vec<String>>(clean)
+        .ok()
+        .filter(|q| !q.is_empty());
+    Ok(queries)
+}
+
+async fn handle_gemini_error_status(
+    pool: &SqlitePool,
+    api_key: &str,
+    status: StatusCode,
+    model_used: &str,
+    resp_text: &str,
+) {
+    if status.as_u16() == 429 {
+        warn!("[AI] Key {} hit quota 429, marking on cooldown", db::mask_key(api_key));
+        db::mark_gemini_key_cooldown(pool, api_key, 3600.0 * 2.0, "Quota exceeded 429").await;
+        return;
+    }
+
+    warn!(
+        target: "ai",
+        model = %model_used,
+        "[AI] Key {} error {}: {}",
+        db::mask_key(api_key),
+        status,
+        resp_text
+    );
+    if status.as_u16() == 400 || status.as_u16() == 403 {
+        db::mark_gemini_key_cooldown(pool, api_key, 3600.0 * 24.0, "Auth error 400/403").await;
+    }
+}
+
+async fn try_generate_queries_once(
+    client: &Client,
+    pool: &SqlitePool,
+    api_key: &str,
+    contents: &serde_json::Value,
+    attempt: usize,
+) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+    let started = Instant::now();
+    let (status, resp_text, model_used) = match post_generate_content_with_fallback(client, api_key, contents).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(
+                target: "ai",
+                duration_ms = started.elapsed().as_millis() as u64,
+                attempt = attempt,
+                "[AI] Request failed with key {}: {}",
+                db::mask_key(api_key),
+                e
+            );
+            return Ok(None);
+        }
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if !status.is_success() {
+        handle_gemini_error_status(pool, api_key, status, &model_used, &resp_text).await;
+        return Ok(None);
+    }
+
+    info!(
+        target: "ai",
+        duration_ms = duration_ms,
+        attempt = attempt,
+        model = %model_used,
+        "[AI] Gemini query generation succeeded in {}ms ({})",
+        duration_ms,
+        model_used
+    );
+    db::mark_gemini_key_used(pool, api_key).await;
+    Ok(parse_queries_from_gemini_response(&resp_text)?)
+}
+
 pub async fn generate_search_queries(
     client: &Client,
     pool: &SqlitePool,
     prompt: &str,
     count: usize,
 ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut attempts = 0;
-    while attempts < 3 {
-        attempts += 1;
-        let api_key = match db::pick_healthy_gemini_key(pool).await {
-            Some(k) => k,
-            None => {
-                warn!("[AI] No healthy Gemini API keys in pool, using fallback search queries");
-                return Ok(vec![prompt.to_string()]);
-            }
+    let contents = build_dj_prompt_body(prompt, count);
+
+    for attempt in 1..=3 {
+        let Some(api_key) = db::pick_healthy_gemini_key(pool).await else {
+            warn!("[AI] No healthy Gemini API keys in pool, using fallback search queries");
+            return Ok(vec![prompt.to_string()]);
         };
 
-        let system_instruction = "You are a music DJ assistant. Generate a diverse list of distinct, real, high-quality songs matching the user's prompt or vibe. Return ONLY a raw JSON array of strings, where each string is in format 'Artist - Song Title'. Do not include markdown codeblocks or explanation.";
-        let contents = json!({
-            "contents": [
-                {
-                    "parts": [
-                        { "text": format!("{}\nUser prompt: {}\nNumber of songs needed: {}", system_instruction, prompt, count) }
-                    ]
-                }
-            ]
-        });
-
-        let started = Instant::now();
-        let (status, resp_text, model_used) = match post_generate_content_with_fallback(client, &api_key, &contents).await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(
-                    target: "ai",
-                    duration_ms = started.elapsed().as_millis() as u64,
-                    attempt = attempts,
-                    "[AI] Request failed with key {}: {}",
-                    db::mask_key(&api_key),
-                    e
-                );
-                continue;
-            }
-        };
-
-        let duration_ms = started.elapsed().as_millis() as u64;
-        if status.is_success() {
-            info!(
-                target: "ai",
-                duration_ms = duration_ms,
-                attempt = attempts,
-                model = %model_used,
-                "[AI] Gemini query generation succeeded in {}ms ({})",
-                duration_ms,
-                model_used
-            );
-            db::mark_gemini_key_used(pool, &api_key).await;
-            let val: serde_json::Value = serde_json::from_str(&resp_text)?;
-            if let Some(text) = val.get("candidates")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("content"))
-                .and_then(|c| c.get("parts"))
-                .and_then(|p| p.get(0))
-                .and_then(|p| p.get("text"))
-                .and_then(|t| t.as_str())
-            {
-                let clean = text.trim()
-                    .trim_start_matches("```json")
-                    .trim_start_matches("```")
-                    .trim_end_matches("```")
-                    .trim();
-
-                if let Ok(queries) = serde_json::from_str::<Vec<String>>(clean) {
-                    if !queries.is_empty() {
-                        return Ok(queries);
-                    }
-                }
-            }
-        } else if status.as_u16() == 429 {
-            warn!("[AI] Key {} hit quota 429, marking on cooldown", db::mask_key(&api_key));
-            db::mark_gemini_key_cooldown(pool, &api_key, 3600.0 * 2.0, "Quota exceeded 429").await;
-        } else {
-            warn!(
-                target: "ai",
-                model = %model_used,
-                "[AI] Key {} error {}: {}",
-                db::mask_key(&api_key),
-                status,
-                resp_text
-            );
-            if status.as_u16() == 400 || status.as_u16() == 403 {
-                db::mark_gemini_key_cooldown(pool, &api_key, 3600.0 * 24.0, "Auth error 400/403").await;
-            }
+        if let Some(queries) = try_generate_queries_once(client, pool, &api_key, &contents, attempt).await? {
+            return Ok(queries);
         }
     }
 

@@ -1,22 +1,20 @@
 use std::collections::HashSet;
 use songbird::tracks::TrackHandle;
 use tracing::info;
-use crate::models::{PlaybackStatus, QueueStateResponse, Song};
+use crate::models::{
+    AiAutoQueueState, PlaybackStatus, PlaybackTransportFlags, QueueStateResponse, Song,
+};
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct GuildMusicState {
     pub guild_id: u64,
     pub status: PlaybackStatus,
     pub channel_id: Option<u64>,
-    pub text_channel_id: Option<u64>,
     pub queue: Vec<Song>,
     pub current_song: Option<Song>,
     pub queue_index: i32,
     pub volume: f32,
     pub loop_enabled: bool,
-    pub is_playing: bool,
-    pub is_paused: bool,
     pub skip_votes: HashSet<u64>,
     pub pause_votes: HashSet<u64>,
     pub resume_votes: HashSet<u64>,
@@ -35,14 +33,11 @@ impl GuildMusicState {
             guild_id,
             status: PlaybackStatus::Disconnected,
             channel_id: None,
-            text_channel_id: None,
             queue: Vec::new(),
             current_song: None,
             queue_index: -1,
             volume: default_volume,
             loop_enabled: false,
-            is_playing: false,
-            is_paused: false,
             skip_votes: HashSet::new(),
             pause_votes: HashSet::new(),
             resume_votes: HashSet::new(),
@@ -56,6 +51,10 @@ impl GuildMusicState {
         }
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.status == PlaybackStatus::Playing
+    }
+
     pub fn transition_to(&mut self, next: PlaybackStatus, reason: impl std::fmt::Display) {
         if self.status != next {
             info!(
@@ -63,8 +62,6 @@ impl GuildMusicState {
                 self.guild_id, self.status, next, reason
             );
             self.status = next;
-            self.is_playing = next == PlaybackStatus::Playing;
-            self.is_paused = next == PlaybackStatus::Paused;
         }
     }
 
@@ -174,41 +171,43 @@ impl GuildMusicState {
         }
     }
 
-    pub async fn to_response(&self, bot_connected: bool, required_votes: u32) -> QueueStateResponse {
-        let mut position = 0.0;
-        let mut effective_status = if !bot_connected {
-            PlaybackStatus::Disconnected
-        } else {
-            self.status
-        };
-
-        // Query active Songbird track handle if connected
-        if bot_connected {
-            if let Some(handle) = &self.track_handle {
-                if let Ok(info) = handle.get_info().await {
-                    position = info.position.as_secs_f64();
-                    match info.playing {
-                        songbird::tracks::PlayMode::Play => {
-                            effective_status = PlaybackStatus::Playing;
-                        }
-                        songbird::tracks::PlayMode::Pause => {
-                            effective_status = PlaybackStatus::Paused;
-                        }
-                        songbird::tracks::PlayMode::Stop | songbird::tracks::PlayMode::End => {
-                            if effective_status != PlaybackStatus::Loading {
-                                effective_status = PlaybackStatus::Idle;
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if effective_status != PlaybackStatus::Loading {
-                    effective_status = PlaybackStatus::Idle;
-                }
-            } else if effective_status == PlaybackStatus::Playing || effective_status == PlaybackStatus::Paused {
-                effective_status = PlaybackStatus::Idle;
-            }
+    async fn resolve_live_status(&self, bot_connected: bool) -> (PlaybackStatus, f64) {
+        if !bot_connected {
+            return (PlaybackStatus::Disconnected, 0.0);
         }
 
+        let Some(handle) = &self.track_handle else {
+            let status = match self.status {
+                PlaybackStatus::Playing | PlaybackStatus::Paused => PlaybackStatus::Idle,
+                other => other,
+            };
+            return (status, 0.0);
+        };
+
+        let Ok(info) = handle.get_info().await else {
+            let status = if self.status == PlaybackStatus::Loading {
+                PlaybackStatus::Loading
+            } else {
+                PlaybackStatus::Idle
+            };
+            return (status, 0.0);
+        };
+
+        let status = match info.playing {
+            songbird::tracks::PlayMode::Play => PlaybackStatus::Playing,
+            songbird::tracks::PlayMode::Pause => PlaybackStatus::Paused,
+            songbird::tracks::PlayMode::Stop | songbird::tracks::PlayMode::End
+                if self.status != PlaybackStatus::Loading =>
+            {
+                PlaybackStatus::Idle
+            }
+            _ => self.status,
+        };
+        (status, info.position.as_secs_f64())
+    }
+
+    pub async fn to_response(&self, bot_connected: bool, required_votes: u32) -> QueueStateResponse {
+        let (effective_status, position) = self.resolve_live_status(bot_connected).await;
         let is_playing = effective_status == PlaybackStatus::Playing;
         let is_paused = effective_status == PlaybackStatus::Paused;
 
@@ -217,7 +216,11 @@ impl GuildMusicState {
             Self::normalize_song(song);
         }
 
-        let mut current = if is_playing || is_paused || effective_status == PlaybackStatus::Loading {
+        let show_current = matches!(
+            effective_status,
+            PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Loading
+        );
+        let mut current = if show_current {
             self.current_song.clone()
         } else {
             None
@@ -234,8 +237,10 @@ impl GuildMusicState {
             queue_index: if has_current { self.queue_index } else { -1 },
             volume: (self.volume * 100.0).round() as i32,
             loop_enabled: self.loop_enabled,
-            is_playing,
-            is_paused,
+            transport: PlaybackTransportFlags {
+                is_playing,
+                is_paused,
+            },
             bot_connected,
             position: if is_playing || is_paused { position } else { 0.0 },
             skip_votes: self.skip_votes.len() as u32,
@@ -246,10 +251,12 @@ impl GuildMusicState {
             resume_votes_required: required_votes,
             stop_votes: self.stop_votes.len() as u32,
             stop_votes_required: required_votes,
-            ai_auto_enabled: self.ai_auto_enabled,
-            ai_prompt: self.ai_prompt.clone(),
-            ai_set_by_name: self.ai_set_by_name.clone(),
-            ai_set_by_avatar: self.ai_set_by_avatar.clone(),
+            ai_auto: AiAutoQueueState {
+                ai_auto_enabled: self.ai_auto_enabled,
+                ai_prompt: self.ai_prompt.clone(),
+                ai_set_by_name: self.ai_set_by_name.clone(),
+                ai_set_by_avatar: self.ai_set_by_avatar.clone(),
+            },
             playback_error: self.playback_error.clone(),
         }
     }

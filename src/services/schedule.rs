@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use serenity::all::{
     ChannelId, ChannelType, Colour, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
@@ -41,42 +42,107 @@ impl ScheduleService {
         let now = chrono::Utc::now();
 
         for ev in events {
-            if let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&ev.start) {
-                let start_utc = start_dt.with_timezone(&chrono::Utc);
-                let diff = start_utc - now;
-                let minutes = diff.num_minutes();
+            let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&ev.start) else {
+                continue;
+            };
+            let start_utc = start_dt.with_timezone(&chrono::Utc);
+            let minutes = (start_utc - now).num_minutes();
 
-                // 1. Lead reminder (starting in 1 to 15 minutes)
-                if minutes > 0 && minutes <= 15 {
-                    if !db::is_occurrence_reminded(&self.pool, &ev.id, "base", "lead").await {
-                        self.send_reminder(&ev, &start_utc, "lead", 15).await;
-                        db::mark_occurrence_reminded(&self.pool, &ev.id, "base", "lead").await;
-                    }
-                }
-
-                // 2. Starting now (within 0 to 2 minutes ago)
-                if minutes >= -2 && minutes <= 0 {
-                    if !db::is_occurrence_reminded(&self.pool, &ev.id, "base", "start").await {
-                        self.send_reminder(&ev, &start_utc, "start", 0).await;
-                        db::mark_occurrence_reminded(&self.pool, &ev.id, "base", "start").await;
-                    }
-                }
+            if minutes > 0 && minutes <= 15 && !db::is_occurrence_reminded(&self.pool, &ev.id, "base", "lead").await {
+                self.send_reminder(&ev, &start_utc, "lead", 15).await;
+                db::mark_occurrence_reminded(&self.pool, &ev.id, "base", "lead").await;
+            }
+            if (-2..=0).contains(&minutes) && !db::is_occurrence_reminded(&self.pool, &ev.id, "base", "start").await {
+                self.send_reminder(&ev, &start_utc, "start", 0).await;
+                db::mark_occurrence_reminded(&self.pool, &ev.id, "base", "start").await;
             }
         }
 
         Ok(())
     }
 
-    pub async fn send_event_invitations(&self, event: &ScheduleEvent, recipient_ids: Option<&[String]>) -> usize {
-        let gid_u64: u64 = match event.guild_id.parse() {
-            Ok(g) => g,
-            Err(_) => return 0,
+    fn event_url(&self, event: &ScheduleEvent) -> String {
+        format!("{}/?tab=schedule&guild={}&event={}", self.frontend_url, event.guild_id, event.id)
+    }
+
+    async fn send_dm_to_user(&self, uid_str: &str, content: &str, embed: CreateEmbed) -> bool {
+        let Ok(uid_u64) = uid_str.parse::<u64>() else {
+            return false;
         };
-        let gid = GuildId::new(gid_u64);
+        let msg = CreateMessage::new().content(content).embed(embed);
+        match UserId::new(uid_u64).create_dm_channel(&self.http).await {
+            Ok(dm) => match dm.send_message(&self.http, msg).await {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!("[Schedule] Could not send event DM to {}: {}", uid_str, e);
+                    false
+                }
+            },
+            Err(e) => {
+                warn!("[Schedule] Could not create DM channel for {}: {}", uid_str, e);
+                false
+            }
+        }
+    }
 
-        let event_url = format!("{}/?tab=schedule&guild={}&event={}", self.frontend_url, event.guild_id, event.id);
+    async fn send_dm_batch(
+        &self,
+        recipient_ids: &[String],
+        skip_user_id: Option<&str>,
+        content: &str,
+        embed: &CreateEmbed,
+    ) -> usize {
+        let mut sent = 0;
+        for uid_str in recipient_ids {
+            if skip_user_id == Some(uid_str.as_str()) {
+                continue;
+            }
+            if self.send_dm_to_user(uid_str, content, embed.clone()).await {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    async fn post_to_guild_channel(
+        &self,
+        gid: GuildId,
+        preferred_type: &str,
+        content: &str,
+        embed: CreateEmbed,
+    ) -> bool {
+        let Some(target_cid) = self.find_schedule_target_channel(gid, preferred_type).await else {
+            warn!("[Schedule] No suitable text channel found in guild {}", gid);
+            return false;
+        };
+        let allowed_mentions = CreateAllowedMentions::new().everyone(false).all_users(true);
+        let msg = CreateMessage::new()
+            .content(content)
+            .embed(embed)
+            .allowed_mentions(allowed_mentions);
+        match target_cid.send_message(&self.http, msg).await {
+            Ok(_) => {
+                info!("[Schedule] Posted schedule message to channel {}", target_cid);
+                true
+            }
+            Err(e) => {
+                warn!("[Schedule] Failed to send schedule message to channel {}: {}", target_cid, e);
+                false
+            }
+        }
+    }
+
+    pub async fn send_event_invitations(
+        &self,
+        event: &ScheduleEvent,
+        recipient_ids: Option<&[String]>,
+    ) -> usize {
+        let Ok(gid_u64) = event.guild_id.parse::<u64>() else {
+            return 0;
+        };
+
+        let event_url = self.event_url(event);
         let embed = self.build_event_invite_embed(event, &event_url);
-
         let organizer_mention = if !event.organizer_id.is_empty() {
             format!("<@{}>", event.organizer_id)
         } else {
@@ -88,82 +154,70 @@ impl ScheduleService {
             organizer_mention, event_title, event_url
         );
 
-        let mut sent_count = 0;
-
-        // If specific recipients were requested (e.g. newly added users)
         if let Some(recipients) = recipient_ids {
-            for uid_str in recipients {
-                if uid_str == &event.organizer_id {
-                    continue;
-                }
-                if let Ok(uid_u64) = uid_str.parse::<u64>() {
-                    let user_id = UserId::new(uid_u64);
-                    let msg = CreateMessage::new().content(&content).embed(embed.clone());
-                    match user_id.create_dm_channel(&self.http).await {
-                        Ok(dm) => {
-                            if let Err(e) = dm.send_message(&self.http, msg).await {
-                                warn!("[Schedule] Could not send event invite DM to {}: {}", uid_str, e);
-                            } else {
-                                sent_count += 1;
-                            }
-                        }
-                        Err(e) => {
-                            warn!("[Schedule] Could not create DM channel for {}: {}", uid_str, e);
-                        }
-                    }
-                }
-            }
-            return sent_count;
+            return self
+                .send_dm_batch(recipients, Some(&event.organizer_id), &content, &embed)
+                .await;
         }
 
-        // Server-wide event -> post to target text channel
         if event.invite_everyone {
-            if let Some(target_cid) = self.find_schedule_target_channel(gid, "event").await {
-                let allowed_mentions = CreateAllowedMentions::new().everyone(false).all_users(true);
-                let msg = CreateMessage::new()
-                    .content(&content)
-                    .embed(embed)
-                    .allowed_mentions(allowed_mentions);
-
-                match target_cid.send_message(&self.http, msg).await {
-                    Ok(_) => {
-                        info!("[Schedule] Sent event invitation for {} to channel {}", event.id, target_cid);
-                        sent_count += 1;
-                    }
-                    Err(e) => {
-                        warn!("[Schedule] Failed to send event invitation to channel {}: {}", target_cid, e);
-                    }
-                }
-            } else {
-                warn!("[Schedule] No suitable text channel found in guild {} to post invitation", gid);
-            }
-        } else {
-            // Direct DMs to invitees
-            for uid_str in &event.invitee_ids {
-                if uid_str == &event.organizer_id {
-                    continue;
-                }
-                if let Ok(uid_u64) = uid_str.parse::<u64>() {
-                    let user_id = UserId::new(uid_u64);
-                    let msg = CreateMessage::new().content(&content).embed(embed.clone());
-                    match user_id.create_dm_channel(&self.http).await {
-                        Ok(dm) => {
-                            if let Err(e) = dm.send_message(&self.http, msg).await {
-                                warn!("[Schedule] Could not send event invite DM to {}: {}", uid_str, e);
-                            } else {
-                                sent_count += 1;
-                            }
-                        }
-                        Err(e) => {
-                            warn!("[Schedule] Could not create DM channel for {}: {}", uid_str, e);
-                        }
-                    }
-                }
-            }
-            info!("[Schedule] Sent {} event invite DMs for {}", sent_count, event.id);
+            return usize::from(
+                self.post_to_guild_channel(GuildId::new(gid_u64), "event", &content, embed)
+                    .await,
+            );
         }
 
-        sent_count
+        let sent = self
+            .send_dm_batch(&event.invitee_ids, Some(&event.organizer_id), &content, &embed)
+            .await;
+        info!("[Schedule] Sent {} event invite DMs for {}", sent, event.id);
+        sent
+    }
+
+    fn find_added_invitees(old_event: &ScheduleEvent, updated_event: &ScheduleEvent) -> Vec<String> {
+        if updated_event.invite_everyone {
+            return Vec::new();
+        }
+        let old_invitees: HashSet<&str> = if old_event.invite_everyone {
+            HashSet::new()
+        } else {
+            old_event.invitee_ids.iter().map(|s| s.as_str()).collect()
+        };
+        updated_event
+            .invitee_ids
+            .iter()
+            .filter(|uid| !old_invitees.contains(uid.as_str()) && uid.as_str() != updated_event.organizer_id.as_str())
+            .cloned()
+            .collect()
+    }
+
+    fn has_timing_changed(old_event: &ScheduleEvent, updated_event: &ScheduleEvent) -> bool {
+        old_event.start != updated_event.start
+            || old_event.duration_minutes != updated_event.duration_minutes
+            || serde_json::to_string(&old_event.recurrence).unwrap_or_default()
+                != serde_json::to_string(&updated_event.recurrence).unwrap_or_default()
+    }
+
+    fn collect_reschedule_recipients(
+        updated_event: &ScheduleEvent,
+        added_invitee_ids: &[String],
+        editor_id: Option<&str>,
+    ) -> Vec<String> {
+        let added_set: HashSet<&str> = added_invitee_ids.iter().map(|s| s.as_str()).collect();
+        let mut recipients: Vec<String> = updated_event
+            .invitee_ids
+            .iter()
+            .filter(|uid| !added_set.contains(uid.as_str()) && editor_id != Some(uid.as_str()))
+            .cloned()
+            .collect();
+
+        if !updated_event.organizer_id.is_empty()
+            && editor_id != Some(updated_event.organizer_id.as_str())
+            && !recipients.iter().any(|uid| uid == &updated_event.organizer_id)
+        {
+            recipients.push(updated_event.organizer_id.clone());
+        }
+        recipients
     }
 
     pub async fn send_event_update_notifications(
@@ -172,128 +226,72 @@ impl ScheduleService {
         updated_event: &ScheduleEvent,
         editor_id: Option<&str>,
     ) -> usize {
-        let mut sent_count = 0;
-        let event_id = &updated_event.id;
-
-        // 1. Newly added persons get a fresh invitation message
-        let old_invitees: std::collections::HashSet<&str> = if !old_event.invite_everyone {
-            old_event.invitee_ids.iter().map(|s| s.as_str()).collect()
+        let added_invitee_ids = Self::find_added_invitees(old_event, updated_event);
+        let mut sent_count = if added_invitee_ids.is_empty() {
+            0
         } else {
-            std::collections::HashSet::new()
+            self.send_event_invitations(updated_event, Some(&added_invitee_ids)).await
         };
 
-        let added_invitee_ids: Vec<String> = if !updated_event.invite_everyone {
-            updated_event
-                .invitee_ids
-                .iter()
-                .filter(|uid| !old_invitees.contains(uid.as_str()) && uid.as_str() != updated_event.organizer_id.as_str())
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        if !added_invitee_ids.is_empty() {
-            sent_count += self.send_event_invitations(updated_event, Some(&added_invitee_ids)).await;
+        if !Self::has_timing_changed(old_event, updated_event) {
+            return sent_count;
         }
 
-        // 2. Check if time/recurrence/duration changed
-        let time_changed = old_event.start != updated_event.start
-            || old_event.duration_minutes != updated_event.duration_minutes
-            || serde_json::to_string(&old_event.recurrence).unwrap_or_default()
-                != serde_json::to_string(&updated_event.recurrence).unwrap_or_default();
+        db::clear_event_reminders(&self.pool, &updated_event.id).await;
+        let Ok(gid_u64) = updated_event.guild_id.parse::<u64>() else {
+            return sent_count;
+        };
 
-        if time_changed {
-            db::clear_event_reminders(&self.pool, event_id).await;
+        let event_url = self.event_url(updated_event);
+        let embed = self.build_event_update_embed(updated_event, &event_url, Some(&old_event.start));
+        let event_title = if updated_event.title.is_empty() { "Scheduled Event" } else { &updated_event.title };
 
-            let gid_u64: u64 = match updated_event.guild_id.parse() {
-                Ok(g) => g,
-                Err(_) => return sent_count,
-            };
-            let gid = GuildId::new(gid_u64);
-
-            let event_url = format!("{}/?tab=schedule&guild={}&event={}", self.frontend_url, updated_event.guild_id, updated_event.id);
-            let embed = self.build_event_update_embed(updated_event, &event_url, Some(&old_event.start));
-            let event_title = if updated_event.title.is_empty() { "Scheduled Event" } else { &updated_event.title };
-
-            if updated_event.invite_everyone {
-                if let Some(target_cid) = self.find_schedule_target_channel(gid, "event").await {
-                    let mut dt_str = String::new();
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&updated_event.start) {
-                        let unix_ts = dt.timestamp();
-                        dt_str = format!("\nNew time: <t:{}:F> (<t:{}:R>)", unix_ts, unix_ts);
-                    }
-                    let content = format!(
-                        "📢 The event **{}** has been rescheduled!{}\nAccept or view details: {}",
-                        event_title, dt_str, event_url
-                    );
-                    let allowed_mentions = CreateAllowedMentions::new().everyone(false).all_users(true);
-                    let msg = CreateMessage::new().content(content).embed(embed).allowed_mentions(allowed_mentions);
-                    if let Ok(_) = target_cid.send_message(&self.http, msg).await {
-                        sent_count += 1;
-                    }
-                }
-            } else {
-                let added_set: std::collections::HashSet<&str> = added_invitee_ids.iter().map(|s| s.as_str()).collect();
-                let existing_invitees: Vec<&str> = updated_event
-                    .invitee_ids
-                    .iter()
-                    .map(|s| s.as_str())
-                    .filter(|uid| !added_set.contains(uid))
-                    .collect();
-
-                let mut recipients_to_notify: Vec<&str> = Vec::new();
-                for uid in &existing_invitees {
-                    if editor_id.map(|ed| ed == *uid).unwrap_or(false) {
-                        continue;
-                    }
-                    recipients_to_notify.push(uid);
-                }
-
-                if !updated_event.organizer_id.is_empty()
-                    && editor_id.map(|ed| ed != updated_event.organizer_id).unwrap_or(true)
-                    && !recipients_to_notify.contains(&updated_event.organizer_id.as_str())
-                {
-                    recipients_to_notify.push(&updated_event.organizer_id);
-                }
-
-                let content = format!(
-                    "📢 The event **{}** has been rescheduled.\nCheck new time & details: {}",
-                    event_title, event_url
-                );
-
-                for uid_str in recipients_to_notify {
-                    if let Ok(uid_u64) = uid_str.parse::<u64>() {
-                        let user_id = UserId::new(uid_u64);
-                        let msg = CreateMessage::new().content(&content).embed(embed.clone());
-                        if let Ok(dm) = user_id.create_dm_channel(&self.http).await {
-                            if let Ok(_) = dm.send_message(&self.http, msg).await {
-                                sent_count += 1;
-                            }
-                        }
-                    }
-                }
+        if updated_event.invite_everyone {
+            let dt_str = chrono::DateTime::parse_from_rfc3339(&updated_event.start)
+                .map(|dt| format!("\nNew time: <t:{}:F> (<t:{}:R>)", dt.timestamp(), dt.timestamp()))
+                .unwrap_or_default();
+            let content = format!(
+                "📢 The event **{}** has been rescheduled!{}\nAccept or view details: {}",
+                event_title, dt_str, event_url
+            );
+            if self.post_to_guild_channel(GuildId::new(gid_u64), "event", &content, embed).await {
+                sent_count += 1;
             }
+            return sent_count;
         }
 
-        sent_count
+        let recipients = Self::collect_reschedule_recipients(updated_event, &added_invitee_ids, editor_id);
+        let content = format!(
+            "📢 The event **{}** has been rescheduled.\nCheck new time & details: {}",
+            event_title, event_url
+        );
+        sent_count + self.send_dm_batch(&recipients, None, &content, &embed).await
     }
 
-    async fn send_reminder(&self, event: &ScheduleEvent, start_dt: &chrono::DateTime<chrono::Utc>, r_type: &str, lead_mins: i64) {
-        let gid_u64: u64 = match event.guild_id.parse() {
-            Ok(g) => g,
-            Err(_) => return,
+    async fn send_reminder(
+        &self,
+        event: &ScheduleEvent,
+        start_dt: &chrono::DateTime<chrono::Utc>,
+        r_type: &str,
+        lead_mins: i64,
+    ) {
+        let Ok(gid_u64) = event.guild_id.parse::<u64>() else {
+            return;
         };
-        let gid = GuildId::new(gid_u64);
-        let event_url = format!("{}/?tab=schedule&guild={}&event={}", self.frontend_url, event.guild_id, event.id);
-
+        let event_url = self.event_url(event);
         let embed = self.build_reminder_embed(event, start_dt, r_type, lead_mins);
 
-        let channel_content = if r_type == "start" {
-            "🎉 **Event starting now!**"
-        } else {
-            &format!("📢 **Upcoming Event in {} minutes!**", lead_mins)
-        };
+        if event.invite_everyone {
+            let channel_content = if r_type == "start" {
+                "🎉 **Event starting now!**".to_string()
+            } else {
+                format!("📢 **Upcoming Event in {} minutes!**", lead_mins)
+            };
+            let _ = self
+                .post_to_guild_channel(GuildId::new(gid_u64), "announcement", &channel_content, embed)
+                .await;
+            return;
+        }
 
         let dm_content = if r_type == "start" {
             format!("🎉 **Starting Now**: Your scheduled event '{}' is starting right now!\nJoin: {}", event.title, event_url)
@@ -301,37 +299,26 @@ impl ScheduleService {
             format!("⏰ **Reminder**: Your scheduled event '{}' starts in {} minutes!\nDetails: {}", event.title, lead_mins, event_url)
         };
 
-        if event.invite_everyone {
-            if let Some(target_cid) = self.find_schedule_target_channel(gid, "announcement").await {
-                let allowed_mentions = CreateAllowedMentions::new().everyone(false).all_users(true);
-                let msg = CreateMessage::new().content(channel_content).embed(embed).allowed_mentions(allowed_mentions);
-                let _ = target_cid.send_message(&self.http, msg).await;
-            }
-        } else {
-            let mut recipients = std::collections::HashSet::new();
-            if !event.organizer_id.is_empty() {
-                recipients.insert(event.organizer_id.clone());
-            }
-            for uid in &event.invitee_ids {
-                recipients.insert(uid.clone());
-            }
-
-            // Exclude declined responses
-            for uid in recipients {
-                let is_declined = event.series_responses.get(&uid).and_then(|v| v.as_str()) == Some("declined")
-                    || event.occurrence_responses.get("base").and_then(|o| o.get(&uid)).and_then(|v| v.as_str()) == Some("declined");
-
-                if !is_declined {
-                    if let Ok(uid_u64) = uid.parse::<u64>() {
-                        let user_id = UserId::new(uid_u64);
-                        let msg = CreateMessage::new().content(&dm_content).embed(embed.clone());
-                        if let Ok(dm) = user_id.create_dm_channel(&self.http).await {
-                            let _ = dm.send_message(&self.http, msg).await;
-                        }
-                    }
-                }
-            }
+        let mut recipients = HashSet::new();
+        if !event.organizer_id.is_empty() {
+            recipients.insert(event.organizer_id.clone());
         }
+        recipients.extend(event.invitee_ids.iter().cloned());
+
+        let active_recipients: Vec<String> = recipients
+            .into_iter()
+            .filter(|uid| {
+                let series_declined = event.series_responses.get(uid).and_then(|v| v.as_str()) == Some("declined");
+                let occ_declined = event
+                    .occurrence_responses
+                    .get("base")
+                    .and_then(|o| o.get(uid))
+                    .and_then(|v| v.as_str())
+                    == Some("declined");
+                !series_declined && !occ_declined
+            })
+            .collect();
+        let _ = self.send_dm_batch(&active_recipients, None, &dm_content, &embed).await;
     }
 
     async fn find_schedule_target_channel(&self, gid: GuildId, preferred_channel_type: &str) -> Option<ChannelId> {
@@ -343,13 +330,10 @@ impl ScheduleService {
             }
         };
 
-        let event_name = "event";
-        let announcement_name = "general";
-
         let candidate_names = if preferred_channel_type == "announcement" {
-            vec![announcement_name, event_name]
+            ["general", "event"]
         } else {
-            vec![event_name, announcement_name]
+            ["event", "general"]
         };
 
         for name in candidate_names {
@@ -363,70 +347,46 @@ impl ScheduleService {
             }
         }
 
-        // Fallback: first text channel
         channels.iter().find(|ch| ch.kind == ChannelType::Text).map(|ch| ch.id)
     }
 
-    fn build_event_invite_embed(&self, event: &ScheduleEvent, event_url: &str) -> CreateEmbed {
-        let title = if event.title.is_empty() { "Scheduled Event" } else { &event.title };
+    fn apply_common_event_fields(
+        &self,
+        mut embed: CreateEmbed,
+        event: &ScheduleEvent,
+        event_url: &str,
+        cta_label: &str,
+        include_recurrence: bool,
+    ) -> CreateEmbed {
         let emoji = self.get_category_emoji(event.category.as_deref());
-        let category = event.category.as_deref().unwrap_or("other");
-        let category_cap = self.capitalize(category);
+        let category_cap = self.capitalize(event.category.as_deref().unwrap_or("other"));
 
-        let desc = if event.description.is_empty() {
-            "You have been invited to join this event!".to_string()
-        } else {
-            event.description.clone()
-        };
-
-        let mut embed = CreateEmbed::new()
-            .title(format!("✉️ {} New Event Invitation: {}", emoji, title))
-            .description(desc)
-            .colour(Colour::from_rgb(114, 137, 218)); // Discord Blurple
-
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&event.start) {
-            let unix_ts = dt.timestamp();
-            embed = embed.field("Start Time", format!("<t:{}:F> (<t:{}:R>)", unix_ts, unix_ts), true);
-        } else {
-            embed = embed.field("Start Time", &event.start, true);
-        }
-
-        embed = embed.field("Duration", format!("{} mins", event.duration_minutes), true);
-        embed = embed.field("Category", format!("{} {}", emoji, category_cap), true);
+        embed = embed
+            .field("Duration", format!("{} mins", event.duration_minutes), true)
+            .field("Category", format!("{} {}", emoji, category_cap), true);
 
         if let Some(loc) = &event.location {
-            match loc.kind.as_str() {
-                "discord" => {
-                    if let Some(cid) = &loc.channel_id {
-                        embed = embed.field("Location", format!("🔊 <#{}>", cid), false);
-                    }
-                }
-                "address" => {
-                    if let Some(addr) = &loc.address {
-                        embed = embed.field("Location", format!("📍 {}", addr), false);
-                    }
-                }
-                "link" => {
-                    if let Some(u) = &loc.url {
-                        embed = embed.field("Location", format!("🔗 [Join Link]({})", u), false);
-                    }
-                }
-                _ => {}
+            let loc_value = match loc.kind.as_str() {
+                "discord" => loc.channel_id.as_ref().map(|cid| format!("🔊 <#{}>", cid)),
+                "address" => loc.address.as_ref().map(|addr| format!("📍 {}", addr)),
+                "link" => loc.url.as_ref().map(|u| format!("🔗 [Join Link]({})", u)),
+                _ => None,
+            };
+            if let Some(val) = loc_value {
+                embed = embed.field("Location", val, false);
             }
         }
 
-        if let Some(rec) = &event.recurrence {
-            if !rec.freq.is_empty() && rec.freq != "none" {
-                let freq_cap = self.capitalize(&rec.freq);
-                embed = embed.field("Recurrence", format!("🔄 Repeats {}", freq_cap), true);
+        if include_recurrence {
+            if let Some(rec) = &event.recurrence {
+                if !rec.freq.is_empty() && rec.freq != "none" {
+                    let freq_cap = self.capitalize(&rec.freq);
+                    embed = embed.field("Recurrence", format!("🔄 Repeats {}", freq_cap), true);
+                }
             }
         }
 
-        embed = embed.field(
-            "RSVP & Details",
-            format!("👉 [**Accept / View on MusicBỏTúi**]({})", event_url),
-            false,
-        );
+        embed = embed.field("RSVP & Details", format!("👉 [**{}**]({})", cta_label, event_url), false);
 
         if let Some(img) = &event.image_url {
             if !img.trim().is_empty() {
@@ -435,17 +395,44 @@ impl ScheduleService {
         }
 
         let organizer = event.organizer_name.as_deref().unwrap_or("Server Member");
-        embed = embed.footer(CreateEmbedFooter::new(format!("Organized by {}", organizer)));
-
-        embed
+        embed.footer(CreateEmbedFooter::new(format!("Organized by {}", organizer)))
     }
 
-    fn build_event_update_embed(&self, event: &ScheduleEvent, event_url: &str, old_start_str: Option<&str>) -> CreateEmbed {
+    fn format_start_field(raw: &str) -> String {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+            let unix_ts = dt.timestamp();
+            format!("<t:{}:F> (<t:{}:R>)", unix_ts, unix_ts)
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn build_event_invite_embed(&self, event: &ScheduleEvent, event_url: &str) -> CreateEmbed {
         let title = if event.title.is_empty() { "Scheduled Event" } else { &event.title };
         let emoji = self.get_category_emoji(event.category.as_deref());
-        let category = event.category.as_deref().unwrap_or("other");
-        let category_cap = self.capitalize(category);
+        let desc = if event.description.is_empty() {
+            "You have been invited to join this event!".to_string()
+        } else {
+            event.description.clone()
+        };
 
+        let embed = CreateEmbed::new()
+            .title(format!("✉️ {} New Event Invitation: {}", emoji, title))
+            .description(desc)
+            .colour(Colour::from_rgb(114, 137, 218))
+            .field("Start Time", Self::format_start_field(&event.start), true);
+
+        self.apply_common_event_fields(embed, event, event_url, "Accept / View on MusicBỏTúi", true)
+    }
+
+    fn build_event_update_embed(
+        &self,
+        event: &ScheduleEvent,
+        event_url: &str,
+        old_start_str: Option<&str>,
+    ) -> CreateEmbed {
+        let title = if event.title.is_empty() { "Scheduled Event" } else { &event.title };
+        let emoji = self.get_category_emoji(event.category.as_deref());
         let desc = if event.description.is_empty() {
             "The scheduled time for this event has been updated.".to_string()
         } else {
@@ -455,133 +442,60 @@ impl ScheduleService {
         let mut embed = CreateEmbed::new()
             .title(format!("🔄 {} Event Rescheduled: {}", emoji, title))
             .description(desc)
-            .colour(Colour::from_rgb(255, 170, 0)); // Warning amber
+            .colour(Colour::from_rgb(255, 170, 0));
 
         if let Some(old_s) = old_start_str {
-            if let Ok(dt_old) = chrono::DateTime::parse_from_rfc3339(old_s) {
-                let old_unix = dt_old.timestamp();
-                embed = embed.field("Previous Time", format!("<t:{}:F>", old_unix), true);
-            } else {
-                embed = embed.field("Previous Time", old_s, true);
-            }
+            let prev = chrono::DateTime::parse_from_rfc3339(old_s)
+                .map(|dt| format!("<t:{}:F>", dt.timestamp()))
+                .unwrap_or_else(|_| old_s.to_string());
+            embed = embed.field("Previous Time", prev, true);
         }
 
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&event.start) {
-            let unix_ts = dt.timestamp();
-            embed = embed.field("New Start Time", format!("<t:{}:F> (<t:{}:R>)", unix_ts, unix_ts), true);
-        } else {
-            embed = embed.field("New Start Time", &event.start, true);
-        }
-
-        embed = embed.field("Duration", format!("{} mins", event.duration_minutes), true);
-        embed = embed.field("Category", format!("{} {}", emoji, category_cap), true);
-
-        if let Some(loc) = &event.location {
-            match loc.kind.as_str() {
-                "discord" => {
-                    if let Some(cid) = &loc.channel_id {
-                        embed = embed.field("Location", format!("🔊 <#{}>", cid), false);
-                    }
-                }
-                "address" => {
-                    if let Some(addr) = &loc.address {
-                        embed = embed.field("Location", format!("📍 {}", addr), false);
-                    }
-                }
-                "link" => {
-                    if let Some(u) = &loc.url {
-                        embed = embed.field("Location", format!("🔗 [Join Link]({})", u), false);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        embed = embed.field(
-            "RSVP & Details",
-            format!("👉 [**Accept / View on MusicBỏTúi**]({})", event_url),
-            false,
-        );
-
-        if let Some(img) = &event.image_url {
-            if !img.trim().is_empty() {
-                embed = embed.image(img.trim());
-            }
-        }
-
-        let organizer = event.organizer_name.as_deref().unwrap_or("Server Member");
-        embed = embed.footer(CreateEmbedFooter::new(format!("Organized by {}", organizer)));
-
-        embed
+        embed = embed.field("New Start Time", Self::format_start_field(&event.start), true);
+        self.apply_common_event_fields(embed, event, event_url, "Accept / View on MusicBỏTúi", false)
     }
 
-    fn build_reminder_embed(&self, event: &ScheduleEvent, start_dt: &chrono::DateTime<chrono::Utc>, r_type: &str, lead_mins: i64) -> CreateEmbed {
+    fn build_reminder_embed(
+        &self,
+        event: &ScheduleEvent,
+        start_dt: &chrono::DateTime<chrono::Utc>,
+        r_type: &str,
+        lead_mins: i64,
+    ) -> CreateEmbed {
         let title = if event.title.is_empty() { "Scheduled Event" } else { &event.title };
         let emoji = self.get_category_emoji(event.category.as_deref());
-        let category = event.category.as_deref().unwrap_or("other");
-        let category_cap = self.capitalize(category);
 
         let (title_text, desc, colour) = if r_type == "start" {
             (
                 format!("🎉 {} Starting Now: {}", emoji, title),
-                if event.description.is_empty() { "This event is starting right now!".to_string() } else { event.description.clone() },
-                Colour::from_rgb(46, 204, 113), // Emerald Green
+                if event.description.is_empty() {
+                    "This event is starting right now!".to_string()
+                } else {
+                    event.description.clone()
+                },
+                Colour::from_rgb(46, 204, 113),
             )
         } else {
             (
                 format!("⏰ {} Starting in {}m: {}", emoji, lead_mins, title),
-                if event.description.is_empty() { format!("This event will start in {} minutes!", lead_mins) } else { event.description.clone() },
-                Colour::from_rgb(52, 152, 219), // Blue
+                if event.description.is_empty() {
+                    format!("This event will start in {} minutes!", lead_mins)
+                } else {
+                    event.description.clone()
+                },
+                Colour::from_rgb(52, 152, 219),
             )
         };
 
         let unix_ts = start_dt.timestamp();
-        let mut embed = CreateEmbed::new()
+        let embed = CreateEmbed::new()
             .title(title_text)
             .description(desc)
             .colour(colour)
-            .field("Start Time", format!("<t:{}:F> (<t:{}:R>)", unix_ts, unix_ts), true)
-            .field("Duration", format!("{} mins", event.duration_minutes), true)
-            .field("Category", format!("{} {}", emoji, category_cap), true);
+            .field("Start Time", format!("<t:{}:F> (<t:{}:R>)", unix_ts, unix_ts), true);
 
-        if let Some(loc) = &event.location {
-            match loc.kind.as_str() {
-                "discord" => {
-                    if let Some(cid) = &loc.channel_id {
-                        embed = embed.field("Location", format!("🔊 <#{}>", cid), false);
-                    }
-                }
-                "address" => {
-                    if let Some(addr) = &loc.address {
-                        embed = embed.field("Location", format!("📍 {}", addr), false);
-                    }
-                }
-                "link" => {
-                    if let Some(u) = &loc.url {
-                        embed = embed.field("Location", format!("🔗 [Join Link]({})", u), false);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let event_url = format!("{}/?tab=schedule&guild={}&event={}", self.frontend_url, event.guild_id, event.id);
-        embed = embed.field(
-            "RSVP & Details",
-            format!("👉 [**View on MusicBỏTúi**]({})", event_url),
-            false,
-        );
-
-        if let Some(img) = &event.image_url {
-            if !img.trim().is_empty() {
-                embed = embed.image(img.trim());
-            }
-        }
-
-        let organizer = event.organizer_name.as_deref().unwrap_or("Server Member");
-        embed = embed.footer(CreateEmbedFooter::new(format!("Organized by {}", organizer)));
-
-        embed
+        let event_url = self.event_url(event);
+        self.apply_common_event_fields(embed, event, &event_url, "View on MusicBỏTúi", false)
     }
 
     fn get_category_emoji(&self, category: Option<&str>) -> &'static str {

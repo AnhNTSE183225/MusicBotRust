@@ -153,34 +153,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("[Shutdown] Ctrl+C signal received!"),
-            Err(err) => error!("[Shutdown] Failed to listen for Ctrl+C signal: {}", err),
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {
-            info!("[Shutdown] Shutdown triggered via Ctrl+C");
-        },
-        _ = terminate => {
-            info!("[Shutdown] Shutdown triggered via SIGTERM");
-        },
+async fn wait_for_ctrl_c() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => info!("[Shutdown] Ctrl+C signal received!"),
+        Err(err) => error!("[Shutdown] Failed to listen for Ctrl+C signal: {}", err),
     }
-    info!("Shutdown signal received, shutting down gracefully...");
+}
+
+#[cfg(unix)]
+async fn wait_for_terminate() {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("failed to install signal handler")
+        .recv()
+        .await;
+}
+
+#[cfg(not(unix))]
+async fn wait_for_terminate() {
+    std::future::pending::<()>().await;
+}
+
+async fn shutdown_signal() {
+    let reason = tokio::select! {
+        () = wait_for_ctrl_c() => "Ctrl+C",
+        () = wait_for_terminate() => "SIGTERM",
+    };
+    info!("[Shutdown] Shutdown triggered via {}; shutting down gracefully...", reason);
 }
 
 fn install_panic_hook() {

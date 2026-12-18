@@ -41,6 +41,24 @@ impl Default for PlaybackStatus {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PlaybackTransportFlags {
+    pub is_playing: bool,
+    pub is_paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AiAutoQueueState {
+    #[serde(default)]
+    pub ai_auto_enabled: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+    #[serde(default)]
+    pub ai_set_by_name: Option<String>,
+    #[serde(default)]
+    pub ai_set_by_avatar: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueStateResponse {
     pub status: PlaybackStatus,
@@ -50,8 +68,8 @@ pub struct QueueStateResponse {
     pub volume: i32,
     #[serde(rename = "loop")]
     pub loop_enabled: bool,
-    pub is_playing: bool,
-    pub is_paused: bool,
+    #[serde(flatten)]
+    pub transport: PlaybackTransportFlags,
     pub bot_connected: bool,
     pub position: f64,
     pub skip_votes: u32,
@@ -62,14 +80,8 @@ pub struct QueueStateResponse {
     pub resume_votes_required: u32,
     pub stop_votes: u32,
     pub stop_votes_required: u32,
-    #[serde(default)]
-    pub ai_auto_enabled: bool,
-    #[serde(default)]
-    pub ai_prompt: String,
-    #[serde(default)]
-    pub ai_set_by_name: Option<String>,
-    #[serde(default)]
-    pub ai_set_by_avatar: Option<String>,
+    #[serde(flatten)]
+    pub ai_auto: AiAutoQueueState,
     #[serde(default)]
     pub playback_error: Option<String>,
 }
@@ -186,15 +198,6 @@ pub struct GeminiKeyInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct GeminiKeysResponse {
-    pub keys: Vec<GeminiKeyInfo>,
-    pub total_active: usize,
-    pub total_keys: usize,
-    pub is_admin: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuildSession {
     pub id: String,
     pub name: String,
@@ -301,14 +304,6 @@ pub struct ScheduleEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct ScheduleDataResponse {
-    pub events: Vec<ScheduleEvent>,
-    pub members: Vec<ServerMember>,
-    pub channels: Vec<ServerChannel>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscordUser {
     pub id: String,
     pub username: String,
@@ -367,5 +362,52 @@ mod tests {
         assert_eq!(decoded.title, "MADEAWISH");
         assert!(decoded.stream_url.is_none());
         assert!(decoded.stream_user_agent.is_none());
+    }
+
+    #[test]
+    fn queue_state_response_preserves_flat_json_wire_contract() {
+        let resp = QueueStateResponse {
+            status: PlaybackStatus::Playing,
+            queue: vec![],
+            current: None,
+            queue_index: -1,
+            volume: 80,
+            loop_enabled: true,
+            transport: PlaybackTransportFlags {
+                is_playing: true,
+                is_paused: false,
+            },
+            bot_connected: true,
+            position: 12.5,
+            skip_votes: 1,
+            skip_votes_required: 2,
+            pause_votes: 0,
+            pause_votes_required: 2,
+            resume_votes: 0,
+            resume_votes_required: 2,
+            stop_votes: 0,
+            stop_votes_required: 2,
+            ai_auto: AiAutoQueueState {
+                ai_auto_enabled: true,
+                ai_prompt: "lofi".to_string(),
+                ai_set_by_name: Some("Alice".to_string()),
+                ai_set_by_avatar: None,
+            },
+            playback_error: None,
+        };
+        let val = serde_json::to_value(&resp).expect("serialize QueueStateResponse");
+        assert_eq!(val["status"], "playing");
+        assert_eq!(val["loop"], true);
+        assert_eq!(val["is_playing"], true);
+        assert_eq!(val["is_paused"], false);
+        assert_eq!(val["bot_connected"], true);
+        assert_eq!(val["ai_auto_enabled"], true);
+        assert_eq!(val["ai_prompt"], "lofi");
+        assert_eq!(val["ai_set_by_name"], "Alice");
+
+        let decoded: QueueStateResponse = serde_json::from_value(val).expect("deserialize");
+        assert!(decoded.transport.is_playing);
+        assert!(!decoded.transport.is_paused);
+        assert!(decoded.ai_auto.ai_auto_enabled);
     }
 }

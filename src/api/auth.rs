@@ -152,8 +152,6 @@ impl FromRequestParts<AppState> for GlobalAdmin {
 pub struct GuildAdmin {
     pub session: UserSession,
     pub guild_id: u64,
-    #[allow(dead_code)]
-    pub guild_id_str: String,
 }
 
 impl FromRequestParts<AppState> for GuildAdmin {
@@ -201,7 +199,6 @@ impl FromRequestParts<AppState> for GuildAdmin {
         Ok(Self {
             session,
             guild_id,
-            guild_id_str,
         })
     }
 }
@@ -239,12 +236,10 @@ mod tests {
             admin_user_id: "admin-1".to_string(),
             host: "127.0.0.1".to_string(),
             port: 0,
-            frontend_url: "http://localhost:3000".to_string(),
-            cors_origins: vec!["*".to_string()],
-            discord_redirect_uri: "http://localhost:8000/callback".to_string(),
+            frontend_url: "https://test.musicbot.invalid".to_string(),
+            discord_redirect_uri: "https://api.musicbot.invalid/callback".to_string(),
             database_url: db_url,
             default_volume: 0.75,
-            normalize_audio: false,
             log_level: "warn".to_string(),
             ai_model: "gemini-3.8-flash".to_string(),
         };

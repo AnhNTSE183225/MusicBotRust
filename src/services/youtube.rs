@@ -188,67 +188,57 @@ async fn search_yt_music(query: &str) -> Option<String> {
         .flatten()
 }
 
-pub async fn extract_song_metadata(
-    query: &str,
+async fn resolve_search_target(clean: &str) -> String {
+    let search_started = Instant::now();
+    match search_yt_music(clean).await {
+        Some(url) => {
+            info!(
+                target: "youtube",
+                duration_ms = search_started.elapsed().as_millis() as u64,
+                query = %clean,
+                "[YouTube] YTM search resolved in {}ms",
+                search_started.elapsed().as_millis()
+            );
+            url
+        }
+        None => {
+            warn!(
+                target: "youtube",
+                duration_ms = search_started.elapsed().as_millis() as u64,
+                query = %clean,
+                "[YouTube] YTM search fallback to ytsearch1 after {}ms",
+                search_started.elapsed().as_millis()
+            );
+            format!("ytsearch1:{}", clean)
+        }
+    }
+}
+
+fn song_from_metadata_json(
+    val: &serde_json::Value,
+    fallback_url: &str,
     requester_id: Option<String>,
     requester_name: Option<String>,
     requester_avatar: Option<String>,
-) -> Result<Song, Box<dyn std::error::Error + Send + Sync>> {
-    let started = Instant::now();
-    let clean = sanitize_query(query);
-
-    let val = if is_youtube_link(&clean) {
-        fetch_direct_metadata(&clean).await?
-    } else {
-        // 1. Prioritize YouTube Music with '#songs' tab filter (official studio songs vs M/Vs)
-        let search_started = Instant::now();
-        let resolved_target = match search_yt_music(&clean).await {
-            Some(url) => {
-                info!(
-                    target: "youtube",
-                    duration_ms = search_started.elapsed().as_millis() as u64,
-                    query = %clean,
-                    "[YouTube] YTM search resolved in {}ms",
-                    search_started.elapsed().as_millis()
-                );
-                url
-            }
-            None => {
-                warn!(
-                    target: "youtube",
-                    duration_ms = search_started.elapsed().as_millis() as u64,
-                    query = %clean,
-                    "[YouTube] YTM search fallback to ytsearch1 after {}ms",
-                    search_started.elapsed().as_millis()
-                );
-                format!("ytsearch1:{}", clean)
-            }
-        };
-
-        fetch_direct_metadata(&resolved_target).await?
-    };
-
-    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("Unknown Title").to_string();
-    let total_ms = started.elapsed().as_millis() as u64;
-    info!(
-        target: "youtube",
-        duration_ms = total_ms,
-        title = %title,
-        "[YouTube] Song metadata ready in {}ms: {}",
-        total_ms,
-        title
-    );
-    let artist = val.get("artist")
+) -> Song {
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown Title")
+        .to_string();
+    let artist = val
+        .get("artist")
         .or_else(|| val.get("uploader"))
         .or_else(|| val.get("channel"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let thumbnail = val.get("thumbnail").and_then(|v| v.as_str()).map(|s| s.to_string());
     let duration = val.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let webpage_url = val.get("webpage_url")
+    let webpage_url = val
+        .get("webpage_url")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| query.to_string());
+        .unwrap_or_else(|| fallback_url.to_string());
     let stream_url = val
         .get("url")
         .and_then(|v| v.as_str())
@@ -260,7 +250,7 @@ pub async fn extract_song_metadata(
         .and_then(|u| u.as_str())
         .map(|s| s.to_string());
 
-    Ok(Song {
+    Song {
         url: webpage_url,
         title,
         artist,
@@ -274,7 +264,37 @@ pub async fn extract_song_metadata(
         error: None,
         stream_url,
         stream_user_agent,
-    })
+    }
+}
+
+pub async fn extract_song_metadata(
+    query: &str,
+    requester_id: Option<String>,
+    requester_name: Option<String>,
+    requester_avatar: Option<String>,
+) -> Result<Song, Box<dyn std::error::Error + Send + Sync>> {
+    let started = Instant::now();
+    let clean = sanitize_query(query);
+
+    let target = if is_youtube_link(&clean) {
+        clean
+    } else {
+        resolve_search_target(&clean).await
+    };
+    let val = fetch_direct_metadata(&target).await?;
+    let song = song_from_metadata_json(&val, query, requester_id, requester_name, requester_avatar);
+
+    let total_ms = started.elapsed().as_millis() as u64;
+    info!(
+        target: "youtube",
+        duration_ms = total_ms,
+        title = %song.title,
+        "[YouTube] Song metadata ready in {}ms: {}",
+        total_ms,
+        song.title
+    );
+
+    Ok(song)
 }
 
 pub const DEFAULT_PLAYLIST_PAGE_SIZE: usize = 20;
