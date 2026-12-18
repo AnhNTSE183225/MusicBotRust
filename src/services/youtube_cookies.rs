@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -244,6 +244,62 @@ pub fn inspect_cookies_status() -> YoutubeCookieStatus {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct JsonCookieEntry {
+    domain: String,
+    name: String,
+    value: String,
+    #[serde(default = "default_cookie_path")]
+    path: String,
+    #[serde(default)]
+    secure: bool,
+    #[serde(rename = "expirationDate", alias = "expiry", alias = "expires", default)]
+    expiration_date: Option<f64>,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+fn try_convert_json_cookies_to_netscape(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with('[') && !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let raw_list = if val.is_array() {
+        val
+    } else {
+        val.get("cookies")?.clone()
+    };
+    let entries: Vec<JsonCookieEntry> = serde_json::from_value(raw_list).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::with_capacity(entries.len() + 1);
+    lines.push("# Netscape HTTP Cookie File".to_string());
+    for entry in entries {
+        let domain = entry.domain.trim();
+        let name = entry.name.trim();
+        if domain.is_empty() || name.is_empty() {
+            continue;
+        }
+        let include_subdomains = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+        let path = if entry.path.trim().is_empty() { "/" } else { entry.path.trim() };
+        let secure = if entry.secure { "TRUE" } else { "FALSE" };
+        let expiry = entry
+            .expiration_date
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.floor() as u64)
+            .unwrap_or(0);
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            domain, include_subdomains, path, secure, expiry, name, entry.value
+        ));
+    }
+    Some(format!("{}\n", lines.join("\n")))
+}
+
 fn normalize_netscape_cookies(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -253,20 +309,23 @@ fn normalize_netscape_cookies(raw: &str) -> Result<String, String> {
         return Err("Cookies file is too large (max 256 KB).".to_string());
     }
 
-    let summary = parse_netscape_cookies_summary(trimmed, now_unix_secs());
+    let candidate = try_convert_json_cookies_to_netscape(trimmed)
+        .unwrap_or_else(|| trimmed.replace("\r\n", "\n"));
+
+    let summary = parse_netscape_cookies_summary(&candidate, now_unix_secs());
     if summary.youtube_cookie_count == 0 {
         return Err(
-            "No valid Netscape YouTube/Google cookies found. Export cookies in Netscape format (tab-separated) from youtube.com."
+            "No valid YouTube/Google cookies found. Paste either Netscape cookies.txt or Cookie-Editor JSON from youtube.com."
                 .to_string(),
         );
     }
 
-    let normalized = if trimmed.starts_with("# Netscape HTTP Cookie File")
-        || trimmed.starts_with("# HTTP Cookie File")
+    let normalized = if candidate.starts_with("# Netscape HTTP Cookie File")
+        || candidate.starts_with("# HTTP Cookie File")
     {
-        format!("{}\n", trimmed.replace("\r\n", "\n"))
+        format!("{}\n", candidate.trim_end())
     } else {
-        format!("# Netscape HTTP Cookie File\n{}\n", trimmed.replace("\r\n", "\n"))
+        format!("# Netscape HTTP Cookie File\n{}\n", candidate.trim_end())
     };
     Ok(normalized)
 }
@@ -441,5 +500,39 @@ mod tests {
         assert!(normalize_netscape_cookies("not a cookie file").is_err());
         assert!(normalize_netscape_cookies(".example.com\tTRUE\t/\tTRUE\t1999999999\tSID\tfoo").is_err());
         assert!(normalize_netscape_cookies(SAMPLE_VALID_COOKIES).is_ok());
+    }
+
+    #[test]
+    fn converts_cookie_editor_json_array_to_netscape_format() {
+        let json_payload = r#"[
+            {
+                "domain": ".youtube.com",
+                "expirationDate": 1999999999.5,
+                "hostOnly": false,
+                "httpOnly": true,
+                "name": "SAPISID",
+                "path": "/",
+                "secure": true,
+                "session": false,
+                "value": "dummy_val"
+            },
+            {
+                "domain": "www.youtube.com",
+                "hostOnly": true,
+                "httpOnly": false,
+                "name": "PREF",
+                "path": "/",
+                "secure": false,
+                "session": true,
+                "value": "tz=UTC"
+            }
+        ]"#;
+        let normalized = normalize_netscape_cookies(json_payload).expect("valid JSON cookies");
+        assert!(normalized.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(normalized.contains(".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tdummy_val"));
+        assert!(normalized.contains("www.youtube.com\tFALSE\t/\tFALSE\t0\tPREF\ttz=UTC"));
+        let summary = parse_netscape_cookies_summary(&normalized, 1_900_000_000);
+        assert_eq!(summary.youtube_cookie_count, 2);
+        assert_eq!(summary.earliest_auth_expiry, Some(1_999_999_999));
     }
 }
