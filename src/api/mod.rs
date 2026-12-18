@@ -1,3 +1,4 @@
+pub mod admin_routes;
 pub mod ai_routes;
 pub mod auth;
 pub mod auth_routes;
@@ -90,6 +91,16 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/ai/keys", get(ai_routes::list_gemini_keys))
         .route("/api/ai/keys/contribute", post(ai_routes::contribute_gemini_key))
         .route("/api/ai/keys/{key_id}", delete(ai_routes::remove_gemini_key))
+        .route(
+            "/api/admin/youtube-cookies",
+            get(admin_routes::get_youtube_cookies_status)
+                .post(admin_routes::upload_youtube_cookies)
+                .delete(admin_routes::delete_youtube_cookies),
+        )
+        .route(
+            "/api/admin/youtube-cookies/verify",
+            post(admin_routes::verify_youtube_cookies),
+        )
         .route("/api/guild/{guild_id}/members", get(schedule_routes::get_guild_members))
         .route("/api/guild/{guild_id}/channels", get(schedule_routes::get_guild_channels))
         .route("/api/schedule/{guild_id}", get(schedule_routes::get_schedule).post(schedule_routes::create_schedule))

@@ -408,4 +408,30 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn global_admin_extractor_blocks_non_admin_youtube_cookies_mutations() {
+        let state = build_test_state().await;
+        seed_session(&state, "tok-regular", "user-999", "RegularListener", vec![]).await;
+
+        let app = create_router(state);
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/youtube-cookies")
+            .header(header::AUTHORIZATION, "Bearer tok-regular")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"content":"test","verify":false}"#))
+            .unwrap();
+        let post_resp = app.clone().oneshot(post_req).await.unwrap();
+        assert_eq!(post_resp.status(), StatusCode::FORBIDDEN);
+
+        let del_req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/admin/youtube-cookies")
+            .header(header::AUTHORIZATION, "Bearer tok-regular")
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app.oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::FORBIDDEN);
+    }
 }

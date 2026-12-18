@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -31,9 +32,18 @@ pub fn build_yt_music_search_url(query: &str) -> String {
     )
 }
 
+fn is_rate_limit_or_bot_check(raw_err: &str) -> bool {
+    let lower = raw_err.to_lowercase();
+    lower.contains("not a bot")
+        || lower.contains("too many requests")
+        || lower.contains("http error 429")
+}
+
 pub fn format_unavailable_reason(raw_err: &str) -> String {
     let lower = raw_err.to_lowercase();
-    if lower.contains("private video") {
+    if is_rate_limit_or_bot_check(&lower) {
+        "YouTube rate-limited or bot-checked this server (HTTP 429). Configure data/youtube_cookies.txt or retry shortly.".to_string()
+    } else if lower.contains("private video") {
         "Video is private and unavailable.".to_string()
     } else if lower.contains("video unavailable")
         || lower.contains("this video is not available")
@@ -177,8 +187,27 @@ pub fn js_runtime_cli_args() -> Vec<String> {
     args
 }
 
+pub const DEFAULT_YOUTUBE_COOKIES_PATH: &str = "data/youtube_cookies.txt";
+
+/// Resolves an optional Netscape `cookies.txt` path dynamically from `YOUTUBE_COOKIES_PATH`
+/// or `data/youtube_cookies.txt`, so cookies can be added/refreshed on disk without restarting.
+pub fn resolve_youtube_cookies_path() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("YOUTUBE_COOKIES_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let default_path = Path::new(DEFAULT_YOUTUBE_COOKIES_PATH);
+    if default_path.is_file() {
+        return Some(default_path.to_path_buf());
+    }
+    None
+}
+
 pub fn log_ytdlp_runtime_diagnostics() {
     let runtimes = detect_js_runtimes();
+    let cookies_path = resolve_youtube_cookies_path();
     match std::process::Command::new("yt-dlp")
         .arg("--version")
         .stdout(Stdio::piped())
@@ -191,9 +220,14 @@ pub fn log_ytdlp_runtime_diagnostics() {
                 target: "youtube",
                 ytdlp_version = %ver,
                 js_runtimes = ?runtimes,
-                "[YouTube] yt-dlp {} ready (JS runtimes: {:?})",
+                cookies_configured = cookies_path.is_some(),
+                "[YouTube] yt-dlp {} ready (JS runtimes: {:?}, cookies: {})",
                 ver,
-                runtimes
+                runtimes,
+                cookies_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".to_string())
             );
             if runtimes.is_empty() {
                 warn!(
@@ -214,14 +248,18 @@ pub fn log_ytdlp_runtime_diagnostics() {
 async fn run_ytdlp_dump_json(
     target: &str,
     strategy: &StreamStrategy,
+    cookies_path: Option<&Path>,
 ) -> Result<std::process::Output, Box<dyn std::error::Error + Send + Sync>> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["--dump-json", "--no-playlist", "--no-warnings", "--force-ipv4"])
         .args(["-f", strategy.format_spec]);
+    if let Some(cookies) = cookies_path {
+        cmd.arg("--cookies").arg(cookies);
+    }
     if let Some(clients) = strategy.player_clients {
         cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
     }
-    if strategy.use_js_runtime {
+    if strategy.use_js_runtime || cookies_path.is_some() {
         cmd.args(js_runtime_cli_args());
     }
     let output = cmd
@@ -237,10 +275,11 @@ async fn fetch_direct_metadata(
     target: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let started = Instant::now();
+    let cookies_path = resolve_youtube_cookies_path();
     let mut last_err = String::new();
 
     for strategy in METADATA_STRATEGIES {
-        let output = run_ytdlp_dump_json(target, strategy).await?;
+        let output = run_ytdlp_dump_json(target, strategy, cookies_path.as_deref()).await?;
         let duration_ms = started.elapsed().as_millis() as u64;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
@@ -251,12 +290,16 @@ async fn fetch_direct_metadata(
                 duration_ms = duration_ms,
                 client = strategy.label,
                 has_stream_url = has_stream_url,
+                cookies_configured = cookies_path.is_some(),
                 query = %target,
                 "[YouTube] Extracted direct metadata in {}ms (strategy={}, cached_stream={})",
                 duration_ms,
                 strategy.label,
                 has_stream_url
             );
+            if cookies_path.is_some() {
+                crate::services::youtube_cookies::record_cookie_auth_success();
+            }
             return Ok(val);
         }
 
@@ -266,10 +309,15 @@ async fn fetch_direct_metadata(
             duration_ms = duration_ms,
             query = %target,
             client = strategy.label,
-            "[YouTube] Metadata strategy '{}' failed, trying next fallback: {}",
+            "[YouTube] Metadata strategy '{}' failed: {}",
             strategy.label,
             last_err
         );
+        // Avoid hammering YouTube with additional retries when the IP is already 429/bot-checked.
+        if is_rate_limit_or_bot_check(&last_err) {
+            crate::services::youtube_cookies::record_cookie_auth_failure(&last_err);
+            break;
+        }
     }
 
     Err(format_unavailable_reason(&last_err).into())
@@ -278,11 +326,15 @@ async fn fetch_direct_metadata(
 async fn search_yt_music(query: &str) -> Option<String> {
     let ytm_url = build_yt_music_search_url(query);
     let fut = async {
-        let output = Command::new("yt-dlp")
-            .arg("--dump-single-json")
+        let mut cmd = Command::new("yt-dlp");
+        cmd.arg("--dump-single-json")
             .arg("--flat-playlist")
             .args(["--playlist-end", "5"])
-            .arg("--no-warnings")
+            .arg("--no-warnings");
+        if let Some(cookies) = resolve_youtube_cookies_path() {
+            cmd.arg("--cookies").arg(cookies);
+        }
+        let output = cmd
             .arg(&ytm_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -547,11 +599,15 @@ pub async fn preview_playlist(
     let fetch_end = offset + page_limit + 1;
     let range_arg = format!("{}:{}", start_item, fetch_end);
 
-    let fut = Command::new("yt-dlp")
-        .arg("--flat-playlist")
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--flat-playlist")
         .args(["--playlist-items", &range_arg])
         .arg("--no-warnings")
-        .arg("-J")
+        .arg("-J");
+    if let Some(cookies) = resolve_youtube_cookies_path() {
+        cmd.arg("--cookies").arg(cookies);
+    }
+    let fut = cmd
         .arg(&clean)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -623,6 +679,10 @@ mod tests {
         assert_eq!(
             format_unavailable_reason("ERROR: unable to download video data: HTTP Error 403: Forbidden"),
             "Video stream is blocked or rate-limited by YouTube (HTTP 403/429)."
+        );
+        assert_eq!(
+            format_unavailable_reason("ERROR: [youtube] IrpAOQT-JqA: Sign in to confirm you\u{2019}re not a bot."),
+            "YouTube rate-limited or bot-checked this server (HTTP 429). Configure data/youtube_cookies.txt or retry shortly."
         );
     }
 

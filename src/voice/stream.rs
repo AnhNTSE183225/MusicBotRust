@@ -5,7 +5,9 @@ use songbird::input::ChildContainer;
 use tracing::{info, warn};
 
 use crate::models::Song;
-use crate::services::youtube::{js_runtime_cli_args, StreamStrategy, PIPE_STREAM_STRATEGIES};
+use crate::services::youtube::{
+    js_runtime_cli_args, resolve_youtube_cookies_path, StreamStrategy, PIPE_STREAM_STRATEGIES,
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type PrebufferedStream = (Vec<u8>, ChildContainer);
@@ -54,6 +56,7 @@ fn spawn_ytdlp_ffmpeg_pipeline(
     song_url: &str,
     strategy: &StreamStrategy,
 ) -> Result<ChildContainer, BoxError> {
+    let cookies_path = resolve_youtube_cookies_path();
     let mut ytdl_cmd = Command::new("yt-dlp");
     ytdl_cmd.args([
         "--no-playlist",
@@ -63,10 +66,13 @@ fn spawn_ytdlp_ffmpeg_pipeline(
         "--fragment-retries",
         "3",
     ]);
+    if let Some(cookies) = &cookies_path {
+        ytdl_cmd.arg("--cookies").arg(cookies);
+    }
     if let Some(clients) = strategy.player_clients {
         ytdl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
     }
-    if strategy.use_js_runtime {
+    if strategy.use_js_runtime || cookies_path.is_some() {
         ytdl_cmd.args(js_runtime_cli_args());
     }
     let mut ytdl = ytdl_cmd
