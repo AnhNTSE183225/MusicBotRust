@@ -19,14 +19,16 @@ fn spawn_direct_ffmpeg(stream_url: &str, user_agent: Option<&str>) -> Result<Chi
     cmd.args([
         "-v",
         "warning",
+        "-rw_timeout",
+        "8000000",
         "-reconnect",
         "1",
         "-reconnect_streamed",
         "1",
         "-reconnect_on_http_error",
-        "4xx,5xx",
+        "5xx",
         "-reconnect_delay_max",
-        "5",
+        "3",
         "-headers",
         BROWSER_HTTP_HEADERS,
     ]);
