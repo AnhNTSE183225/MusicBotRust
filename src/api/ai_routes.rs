@@ -9,7 +9,10 @@ use tracing::info;
 
 use crate::api::auth::{extract_session, is_global_admin, ApiRejection, AuthQuery, GlobalAdmin};
 use crate::api::playlist_routes::build_queued_song;
-use crate::api::queue_routes::{add_song, build_requester_identity, ensure_voice_connected};
+use crate::api::queue_routes::{
+    add_song, build_requester_identity, ensure_voice_connected, resolve_user_voice_channel,
+    spawn_background_voice_join,
+};
 use crate::api::AppState;
 use crate::db;
 use crate::models::{
@@ -58,8 +61,61 @@ pub async fn ai_confirm(
     Query(q): Query<AuthQuery>,
     State(state): State<AppState>,
     Json(req): Json<AddSongRequest>,
-) -> Result<impl IntoResponse, ApiRejection> {
-    add_song(Path(guild_id), headers, Query(q), State(state), Json(req)).await
+) -> Result<axum::response::Response, ApiRejection> {
+    let has_preview_metadata = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
+    if !has_preview_metadata {
+        return Ok(add_song(Path(guild_id), headers, Query(q), State(state), Json(req))
+            .await?
+            .into_response());
+    }
+
+    let session = extract_session(&headers, Some(&q), &state).await?;
+    let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    let already_connected = state.voice_mgr.is_connected(gid_u64).await;
+    if !already_connected
+        && resolve_user_voice_channel(&state, &session.user.id, gid_u64).is_none()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "You must be in a voice channel first to play music" })),
+        ));
+    }
+
+    let (requester_name, requester_avatar) = build_requester_identity(&session);
+    let title = req
+        .title
+        .unwrap_or_else(|| "YouTube Track".to_string());
+    let song = build_queued_song(
+        req.url,
+        title,
+        req.artist,
+        req.thumbnail,
+        req.duration.unwrap_or(0.0),
+        &session.user.id,
+        &requester_name,
+        &requester_avatar,
+    );
+    let queue_id = song.queue_id.clone();
+
+    let _ = state.voice_mgr.enqueue_batch(gid_u64, vec![song]).await;
+    if !already_connected {
+        spawn_background_voice_join(state.clone(), session.user.id, gid_u64);
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "queued",
+            "queue_id": queue_id
+        })),
+    )
+        .into_response())
 }
 
 pub async fn ai_confirm_batch(

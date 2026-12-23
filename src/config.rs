@@ -13,6 +13,39 @@ pub struct YamlConfig {
     pub storage: Option<StorageConfig>,
     #[serde(default)]
     pub ai: Option<AiConfigYaml>,
+    #[serde(default)]
+    pub ingestion: Option<IngestionConfigYaml>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct IngestionConfigYaml {
+    #[serde(default)]
+    pub max_concurrent_jobs: Option<usize>,
+    #[serde(default)]
+    pub max_pending_per_guild: Option<usize>,
+    #[serde(default)]
+    pub max_pending_per_user: Option<usize>,
+    #[serde(default)]
+    pub rate_limit_cooldown_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestionConfig {
+    pub max_concurrent_jobs: usize,
+    pub max_pending_per_guild: usize,
+    pub max_pending_per_user: usize,
+    pub rate_limit_cooldown_ms: u64,
+}
+
+impl Default for IngestionConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_jobs: 2,
+            max_pending_per_guild: 50,
+            max_pending_per_user: 0,
+            rate_limit_cooldown_ms: 5000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -60,6 +93,7 @@ pub struct AppConfig {
     pub default_volume: f32,
     pub log_level: String,
     pub ai_model: String,
+    pub ingestion: IngestionConfig,
 }
 
 fn resolve_discord_profile() -> String {
@@ -158,6 +192,19 @@ fn resolve_ai_model(yaml_config: Option<&YamlConfig>) -> String {
         .unwrap_or_else(|| crate::services::ai::DEFAULT_GEMINI_MODEL.to_string())
 }
 
+fn resolve_ingestion_config(yaml_config: Option<&YamlConfig>) -> IngestionConfig {
+    let defaults = IngestionConfig::default();
+    let Some(y) = yaml_config.and_then(|c| c.ingestion.as_ref()) else {
+        return defaults;
+    };
+    IngestionConfig {
+        max_concurrent_jobs: y.max_concurrent_jobs.unwrap_or(defaults.max_concurrent_jobs).max(1),
+        max_pending_per_guild: y.max_pending_per_guild.unwrap_or(defaults.max_pending_per_guild),
+        max_pending_per_user: y.max_pending_per_user.unwrap_or(defaults.max_pending_per_user),
+        rate_limit_cooldown_ms: y.rate_limit_cooldown_ms.unwrap_or(defaults.rate_limit_cooldown_ms),
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let _ = dotenvy::dotenv();
@@ -184,6 +231,7 @@ impl AppConfig {
             .or_else(|| yaml_config.as_ref().and_then(|y| y.storage.as_ref()).and_then(|s| s.log_level.clone()))
             .unwrap_or_else(|| if discord_profile == "DEV" { "DEBUG" } else { "INFO" }.to_string());
         let ai_model = resolve_ai_model(yaml_config.as_ref());
+        let ingestion = resolve_ingestion_config(yaml_config.as_ref());
 
         Ok(Self {
             discord_token,
@@ -199,6 +247,7 @@ impl AppConfig {
             default_volume,
             log_level,
             ai_model,
+            ingestion,
         })
     }
 }

@@ -16,9 +16,11 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::api::AppState;
 use crate::config::AppConfig;
+use crate::services::ingestion::{IngestionQueueService, YtDlpMetadataExtractor};
 use crate::services::lyrics::LyricsService;
 use crate::services::schedule::ScheduleService;
 use crate::voice::manager::VoiceManager;
+use crate::voice::playback::VoiceManagerSink;
 
 struct BotEventHandler;
 
@@ -106,6 +108,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.default_volume,
     ));
 
+    let ingestion_svc = Arc::new(IngestionQueueService::new(
+        config.ingestion.clone(),
+        Arc::new(YtDlpMetadataExtractor),
+        Arc::new(VoiceManagerSink(voice_mgr.clone())),
+    ));
+    ingestion_svc.clone().start_workers();
+
     let lyrics_svc = Arc::new(LyricsService::new());
     let schedule_svc = Arc::new(ScheduleService::new(
         pool.clone(),
@@ -126,6 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config: config.clone(),
         pool,
         voice_mgr,
+        ingestion_svc,
         lyrics_svc,
         schedule_svc,
         http_client: reqwest::Client::builder().build().unwrap_or_default(),

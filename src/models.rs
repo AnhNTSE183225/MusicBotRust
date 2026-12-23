@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SongStatus {
+    Pending,
+    Loading,
+    #[default]
+    Ready,
+    Error,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Song {
     pub url: String,
@@ -7,6 +17,8 @@ pub struct Song {
     pub artist: Option<String>,
     pub thumbnail: Option<String>,
     pub duration: f64,
+    #[serde(default)]
+    pub status: SongStatus,
     #[serde(default)]
     pub requester_id: Option<String>,
     #[serde(default)]
@@ -107,7 +119,10 @@ pub struct VolumeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexRequest {
+    #[serde(default)]
     pub index: i32,
+    #[serde(default)]
+    pub queue_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +358,7 @@ mod tests {
             artist: Some("Artist".to_string()),
             thumbnail: None,
             duration: 95.0,
+            status: SongStatus::Ready,
             requester_id: None,
             requester_name: None,
             requester_avatar: None,

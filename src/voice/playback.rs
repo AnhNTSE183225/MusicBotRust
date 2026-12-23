@@ -7,7 +7,8 @@ use serenity::all::GuildId;
 use songbird::events::{Event, EventContext, EventHandler, TrackEvent};
 use tracing::{error, info, warn};
 
-use crate::models::{PlaybackStatus, Song};
+use crate::models::{PlaybackStatus, Song, SongStatus};
+use crate::services::ingestion::IngestionSink;
 use crate::voice::manager::VoiceManager;
 use crate::voice::stream::open_audio_stream;
 
@@ -41,18 +42,80 @@ impl Drop for PrefetchGuard {
 }
 
 impl VoiceManager {
-    pub async fn enqueue_song(self: &Arc<Self>, guild_id: u64, song: Song) -> Result<(), BoxError> {
+    pub async fn enqueue_placeholder(
+        self: &Arc<Self>,
+        guild_id: u64,
+        placeholder: Song,
+    ) -> usize {
         let state_arc = self.get_or_create_state(guild_id).await;
-        let should_start = {
+        let position = {
             let mut state = state_arc.write().await;
-            state.queue.push(song);
-            state.should_auto_start_on_enqueue()
+            state.queue.push(placeholder);
+            state.queue.len()
+        };
+        self.notify_state_changed(guild_id);
+        position
+    }
+
+    pub async fn mark_song_loading(self: &Arc<Self>, guild_id: u64, queue_id: &str) {
+        let state_arc = self.get_or_create_state(guild_id).await;
+        let changed = {
+            let mut state = state_arc.write().await;
+            state.transition_song_status(queue_id, SongStatus::Loading, "extracting track metadata")
+        };
+        if changed {
+            self.notify_state_changed(guild_id);
+        }
+    }
+
+    pub async fn finalize_ingested_song(
+        self: &Arc<Self>,
+        guild_id: u64,
+        queue_id: &str,
+        result: Result<Song, String>,
+    ) {
+        let connected = self.is_connected(guild_id).await;
+        let state_arc = self.get_or_create_state(guild_id).await;
+        let (applied, song_to_start) = {
+            let mut state = state_arc.write().await;
+            let applied = state.apply_ingested_song(queue_id, result);
+            let next = if applied && connected && state.should_auto_start_on_enqueue() {
+                state.advance_next_track()
+            } else {
+                None
+            };
+            (applied, next)
         };
 
-        if should_start {
-            self.play_next(guild_id).await?;
+        if !applied {
+            return;
         }
-        Ok(())
+        self.notify_state_changed(guild_id);
+
+        if let Some(song) = song_to_start {
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = mgr.play_song_internal(guild_id, song).await {
+                    warn!(
+                        target: "musicbot::voice",
+                        guild_id = guild_id,
+                        "[Voice] Background playback start after ingestion failed: {}",
+                        e
+                    );
+                }
+            });
+        } else if connected {
+            self.prefetch_next_track(guild_id).await;
+        }
+    }
+
+    pub async fn record_playback_error(&self, guild_id: u64, message: impl Into<String>) {
+        let state_arc = self.get_or_create_state(guild_id).await;
+        {
+            let mut state = state_arc.write().await;
+            state.playback_error = Some(message.into());
+        }
+        self.notify_state_changed(guild_id);
     }
 
     pub async fn enqueue_batch(
@@ -72,6 +135,7 @@ impl VoiceManager {
                 None
             }
         };
+        self.notify_state_changed(guild_id);
 
         // Start audio buffering in the background so batch HTTP responses
         // (AI "Add all" and playlist imports) return immediately while SSE reflects Loading -> Playing.
@@ -111,9 +175,10 @@ impl VoiceManager {
 
         let state_arc = self.get_or_create_state(guild_id).await;
         let next_song = state_arc.write().await.advance_next_track();
+        self.notify_state_changed(guild_id);
 
         let Some(song) = next_song else {
-            info!("[Voice] Queue ended for guild {}", guild_id);
+            info!("[Voice] Queue ended or waiting for pending track in guild {}", guild_id);
             return Ok(());
         };
 
@@ -126,6 +191,8 @@ impl VoiceManager {
         let mut state = state_arc.write().await;
         state.transition_to(PlaybackStatus::Disconnected, reason);
         state.track_handle = None;
+        drop(state);
+        self.notify_state_changed(guild_id);
     }
 
     async fn record_stream_failure(&self, guild_id: u64, song: &Song) -> BoxError {
@@ -140,13 +207,23 @@ impl VoiceManager {
         let reason = "All YouTube stream sources failed (video unavailable or blocked with HTTP 403).";
         let state_arc = self.get_or_create_state(guild_id).await;
         state_arc.write().await.mark_current_track_failed(&song.title, reason);
+        self.notify_state_changed(guild_id);
         format!("'{}' is unavailable or having issues: {}", song.title, reason).into()
     }
 
     async fn is_song_still_selected(&self, guild_id: u64, song: &Song) -> bool {
         let state_arc = self.get_or_create_state(guild_id).await;
         let state = state_arc.read().await;
-        !matches!(&state.current_song, Some(curr) if curr.url != song.url)
+        match &state.current_song {
+            Some(curr) => {
+                if let (Some(curr_id), Some(target_id)) = (&curr.queue_id, &song.queue_id) {
+                    curr_id == target_id
+                } else {
+                    curr.url == song.url
+                }
+            }
+            None => true,
+        }
     }
 
     async fn attach_and_start_track(
@@ -184,6 +261,8 @@ impl VoiceManager {
         state.skip_votes.clear();
         state.pause_votes.clear();
         state.resume_votes.clear();
+        drop(state);
+        self.notify_state_changed(guild_id);
     }
 
     pub async fn play_song_internal(
@@ -202,6 +281,7 @@ impl VoiceManager {
             .write()
             .await
             .transition_to(PlaybackStatus::Loading, format!("buffering stream for '{}'", song.title));
+        self.notify_state_changed(guild_id);
 
         let Some((initial_bytes, container)) = open_audio_stream(guild_id, &song).await? else {
             return Err(self.record_stream_failure(guild_id, &song).await);
@@ -234,7 +314,12 @@ impl VoiceManager {
                 None
             };
             target
-                .filter(|s| s.stream_url.is_none() && s.error.is_none() && !s.url.is_empty())
+                .filter(|s| {
+                    s.status == SongStatus::Ready
+                        && s.stream_url.is_none()
+                        && s.error.is_none()
+                        && !s.url.is_empty()
+                })
                 .map(|s| (s.queue_id.clone(), s.url.clone(), s.title.clone()))
         };
 
@@ -327,6 +412,8 @@ impl VoiceManager {
                         song.requester_avatar = Some("/logo_icon.svg".to_string());
                         state.queue.push(song);
                     }
+                    drop(state);
+                    mgr.notify_state_changed(guild_id);
                 }
             }
         });
@@ -345,17 +432,39 @@ impl VoiceManager {
         Ok(())
     }
 
-    pub async fn skipto(self: &Arc<Self>, guild_id: u64, index: usize) -> Result<(), BoxError> {
-        info!("[Voice] Skipto {} for guild {}", index, guild_id);
+    pub async fn skipto_target(
+        self: &Arc<Self>,
+        guild_id: u64,
+        queue_id: Option<&str>,
+        index: usize,
+    ) -> Result<bool, BoxError> {
+        info!(
+            "[Voice] Skipto queue_id={:?} index={} for guild {}",
+            queue_id, index, guild_id
+        );
         let state_arc = self.get_or_create_state(guild_id).await;
-        {
+        let selected = {
             let mut state = state_arc.write().await;
-            if index > 0 && index <= state.queue.len() {
-                state.queue_index = (index as i32) - 2;
+            let zero_idx = if let Some(qid) = queue_id.filter(|s| !s.is_empty()) {
+                state.find_index_by_queue_id(qid)
+            } else if index > 0 && index <= state.queue.len() {
+                Some(index - 1)
+            } else {
+                None
+            };
+            let Some(idx) = zero_idx else {
+                return Ok(false);
+            };
+            if state.queue[idx].status != SongStatus::Ready {
+                return Ok(false);
             }
+            state.queue_index = (idx as i32) - 1;
+            true
+        };
+        if selected {
+            self.skip(guild_id).await?;
         }
-        self.skip(guild_id).await?;
-        Ok(())
+        Ok(selected)
     }
 
     pub async fn pause(&self, guild_id: u64) -> Result<(), BoxError> {
@@ -366,6 +475,8 @@ impl VoiceManager {
         }
         state.transition_to(PlaybackStatus::Paused, "paused by user");
         state.pause_votes.clear();
+        drop(state);
+        self.notify_state_changed(guild_id);
         Ok(())
     }
 
@@ -377,6 +488,8 @@ impl VoiceManager {
         }
         state.transition_to(PlaybackStatus::Playing, "resumed by user");
         state.resume_votes.clear();
+        drop(state);
+        self.notify_state_changed(guild_id);
         Ok(())
     }
 
@@ -396,19 +509,35 @@ impl VoiceManager {
         state.pause_votes.clear();
         state.resume_votes.clear();
         state.stop_votes.clear();
+        drop(state);
+        self.notify_state_changed(guild_id);
         Ok(())
     }
 
-    pub async fn clear(&self, guild_id: u64) -> Result<(), BoxError> {
+    pub async fn clear(&self, guild_id: u64) -> Vec<String> {
         let state_arc = self.get_or_create_state(guild_id).await;
-        state_arc.write().await.clear_queue_preserving_active();
-        Ok(())
+        let removed_ids = state_arc.write().await.clear_queue_preserving_active();
+        self.notify_state_changed(guild_id);
+        removed_ids
     }
 
-    pub async fn remove(&self, guild_id: u64, index: usize) -> Result<(), BoxError> {
+    pub async fn remove_target(
+        &self,
+        guild_id: u64,
+        queue_id: Option<&str>,
+        index: usize,
+    ) -> Option<String> {
         let state_arc = self.get_or_create_state(guild_id).await;
-        state_arc.write().await.remove_queue_item(index);
-        Ok(())
+        let removed = {
+            let mut state = state_arc.write().await;
+            if let Some(qid) = queue_id.filter(|s| !s.is_empty()) {
+                state.remove_queue_item_by_id(qid)
+            } else {
+                state.remove_queue_item(index)
+            }
+        };
+        self.notify_state_changed(guild_id);
+        removed
     }
 
     pub async fn set_volume(&self, guild_id: u64, volume: i32) -> Result<(), BoxError> {
@@ -419,12 +548,15 @@ impl VoiceManager {
         if let Some(h) = &state.track_handle {
             let _ = h.set_volume(vol_f32);
         }
+        drop(state);
+        self.notify_state_changed(guild_id);
         Ok(())
     }
 
     pub async fn set_loop(&self, guild_id: u64, loop_enabled: bool) -> Result<(), BoxError> {
         let state_arc = self.get_or_create_state(guild_id).await;
         state_arc.write().await.loop_enabled = loop_enabled;
+        self.notify_state_changed(guild_id);
         Ok(())
     }
 
@@ -443,6 +575,19 @@ impl VoiceManager {
                 guild_id, track_uuid
             );
         }
+    }
+}
+
+pub struct VoiceManagerSink(pub Arc<VoiceManager>);
+
+#[async_trait]
+impl IngestionSink for VoiceManagerSink {
+    async fn on_job_started(&self, guild_id: u64, queue_id: &str) {
+        self.0.mark_song_loading(guild_id, queue_id).await;
+    }
+
+    async fn on_job_finished(&self, guild_id: u64, queue_id: &str, result: Result<Song, String>) {
+        self.0.finalize_ingested_song(guild_id, queue_id, result).await;
     }
 }
 

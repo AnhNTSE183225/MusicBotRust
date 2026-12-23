@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::api::auth::{extract_session, ApiRejection, AuthQuery};
 use crate::api::queue_routes::{build_requester_identity, ensure_voice_connected};
 use crate::api::AppState;
-use crate::models::{AddPlaylistRequest, AddSongRequest, PlaylistPreviewRequest, Song};
+use crate::models::{AddPlaylistRequest, AddSongRequest, PlaylistPreviewRequest, Song, SongStatus};
 
 pub fn build_queued_song(
     url: String,
@@ -27,6 +27,7 @@ pub fn build_queued_song(
         artist,
         thumbnail,
         duration,
+        status: SongStatus::Ready,
         requester_id: Some(user_id.to_string()),
         requester_name: Some(requester_name.to_string()),
         requester_avatar: requester_avatar.clone(),

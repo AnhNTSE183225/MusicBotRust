@@ -3,7 +3,7 @@ use std::time::Instant;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::models::{PlaylistPreviewResponse, PlaylistTrackItem, Song};
+use crate::models::{PlaylistPreviewResponse, PlaylistTrackItem, Song, SongStatus};
 use crate::services::youtube::{
     format_unavailable_reason, is_rate_limit_or_bot_check, is_youtube_link,
     resolve_youtube_cookies_path, sanitize_query,
@@ -68,6 +68,7 @@ pub fn parse_flat_search_preview_json(
         artist,
         thumbnail,
         duration,
+        status: SongStatus::Ready,
         requester_id: None,
         requester_handle: requester_name.clone(),
         requester_name,

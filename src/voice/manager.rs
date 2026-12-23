@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use reqwest::Client;
 use serenity::all::{Cache, ChannelId, GuildId};
 use songbird::Songbird;
 use sqlx::SqlitePool;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{error, info};
 use crate::models::{PlaybackStatus, QueueStateResponse};
 use crate::voice::state::GuildMusicState;
@@ -41,6 +41,8 @@ pub struct VoiceManager {
     pub(super) songbird: Arc<Songbird>,
     pub(super) cache: Arc<Cache>,
     states: Arc<RwLock<HashMap<u64, Arc<RwLock<GuildMusicState>>>>>,
+    notifiers: StdMutex<HashMap<u64, Arc<Notify>>>,
+    join_locks: StdMutex<HashMap<u64, Arc<Mutex<()>>>>,
     pub(super) http_client: Client,
     pub(super) db_pool: SqlitePool,
     default_volume: f32,
@@ -57,6 +59,8 @@ impl VoiceManager {
             songbird,
             cache,
             states: Arc::new(RwLock::new(HashMap::new())),
+            notifiers: StdMutex::new(HashMap::new()),
+            join_locks: StdMutex::new(HashMap::new()),
             http_client: Client::builder()
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                 .build()
@@ -64,6 +68,30 @@ impl VoiceManager {
             db_pool,
             default_volume,
         }
+    }
+
+    pub fn subscribe_notify(&self, guild_id: u64) -> Arc<Notify> {
+        let mut map = self.notifiers.lock().expect("voice notifiers mutex poisoned");
+        map.entry(guild_id)
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub fn notify_state_changed(&self, guild_id: u64) {
+        let notifier = {
+            let map = self.notifiers.lock().expect("voice notifiers mutex poisoned");
+            map.get(&guild_id).cloned()
+        };
+        if let Some(n) = notifier {
+            n.notify_waiters();
+        }
+    }
+
+    pub fn get_join_lock(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        let mut map = self.join_locks.lock().expect("voice join locks mutex poisoned");
+        map.entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub async fn get_or_create_state(&self, guild_id: u64) -> Arc<RwLock<GuildMusicState>> {
@@ -120,6 +148,7 @@ impl VoiceManager {
             info!("[Voice] Pending queue detected, triggering playback upon channel join");
             self.play_current(guild_id).await?;
         }
+        self.notify_state_changed(guild_id);
 
         Ok(())
     }
@@ -146,6 +175,8 @@ impl VoiceManager {
         state.pause_votes.clear();
         state.resume_votes.clear();
         state.stop_votes.clear();
+        drop(state);
+        self.notify_state_changed(guild_id);
         Ok(())
     }
 
@@ -210,11 +241,11 @@ impl VoiceManager {
         let channel_id = self.get_active_channel_id(guild_id).await;
         let participants = self.get_voice_participants(guild_id, channel_id);
         let req_votes = self.calculate_required_votes(participants.len());
+        let connected = self.is_connected(guild_id).await;
 
         let state_arc = self.get_or_create_state(guild_id).await;
-        let state = state_arc.read().await;
-        let connected = self.is_connected(guild_id).await;
-        state.to_response(connected, req_votes).await
+        let snapshot = state_arc.read().await.snapshot_for_response();
+        GuildMusicState::build_response(snapshot, connected, req_votes).await
     }
 
     async fn cast_vote(&self, guild_id: u64, user_id: u64, kind: VoteKind) -> (bool, u32, u32) {
@@ -255,8 +286,12 @@ impl VoiceManager {
         );
         if count >= req {
             votes.clear();
+            drop(state);
+            self.notify_state_changed(guild_id);
             (true, count, req)
         } else {
+            drop(state);
+            self.notify_state_changed(guild_id);
             (false, count, req)
         }
     }

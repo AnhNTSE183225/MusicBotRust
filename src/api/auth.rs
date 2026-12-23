@@ -217,9 +217,11 @@ mod tests {
     use crate::api::create_router;
     use crate::config::AppConfig;
     use crate::models::{DiscordGuild, DiscordUser};
+    use crate::services::ingestion::{IngestionQueueService, YtDlpMetadataExtractor};
     use crate::services::lyrics::LyricsService;
     use crate::services::schedule::ScheduleService;
     use crate::voice::manager::VoiceManager;
+    use crate::voice::playback::VoiceManagerSink;
 
     async fn build_test_state() -> AppState {
         let db_url = format!(
@@ -242,6 +244,7 @@ mod tests {
             default_volume: 0.75,
             log_level: "warn".to_string(),
             ai_model: "gemini-3.8-flash".to_string(),
+            ingestion: crate::config::IngestionConfig::default(),
         };
 
         let serenity_cache = Arc::new(serenity::all::Cache::default());
@@ -252,6 +255,11 @@ mod tests {
             serenity_cache.clone(),
             pool.clone(),
             config.default_volume,
+        ));
+        let ingestion_svc = Arc::new(IngestionQueueService::new(
+            config.ingestion.clone(),
+            Arc::new(YtDlpMetadataExtractor),
+            Arc::new(VoiceManagerSink(voice_mgr.clone())),
         ));
         let lyrics_svc = Arc::new(LyricsService::new());
         let schedule_svc = Arc::new(ScheduleService::new(
@@ -264,6 +272,7 @@ mod tests {
             config,
             pool,
             voice_mgr,
+            ingestion_svc,
             lyrics_svc,
             schedule_svc,
             http_client: reqwest::Client::new(),

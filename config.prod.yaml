@@ -154,6 +154,13 @@ api:
     - "https://musicbotui.pages.dev"
     - "https://anhntse183225.github.io"
 
+# Song Ingestion Queue Settings
+ingestion:
+  max_concurrent_jobs: 2
+  max_pending_per_guild: 50
+  max_pending_per_user: 0
+  rate_limit_cooldown_ms: 5000
+
 # AI Service Settings
 ai:
   model: "gemini-3.5-flash-lite"

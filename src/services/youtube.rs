@@ -5,7 +5,7 @@ use std::time::Instant;
 use regex::Regex;
 use tokio::process::Command;
 use tracing::{info, warn};
-use crate::models::Song;
+use crate::models::{Song, SongStatus};
 
 pub use crate::services::youtube_preview::{
     DEFAULT_PLAYLIST_PAGE_SIZE, preview_playlist, search_song_preview,
@@ -282,6 +282,7 @@ async fn run_ytdlp_dump_json(
         .arg(target)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output()
         .await?;
     Ok(output)
@@ -354,6 +355,7 @@ async fn search_yt_music(query: &str) -> Option<String> {
             .arg(&ytm_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output()
             .await
             .ok()?;
@@ -457,6 +459,7 @@ fn song_from_metadata_json(
         artist,
         thumbnail,
         duration,
+        status: SongStatus::Ready,
         requester_id,
         requester_handle: requester_name.clone(),
         requester_name,
