@@ -4,7 +4,6 @@ pub mod auth;
 pub mod auth_routes;
 pub mod playlist_routes;
 pub mod queue_routes;
-pub mod schedule_routes;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -14,11 +13,11 @@ use axum::{
     http::{header, Method},
     middleware::{self, Next},
     response::Response,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
     Router,
 };
 use reqwest::Client;
-use serenity::all::{Cache, Http};
+use serenity::all::Cache;
 use sqlx::SqlitePool;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -26,7 +25,6 @@ use tracing::{info, warn};
 use crate::config::AppConfig;
 use crate::services::ingestion::IngestionQueueService;
 use crate::services::lyrics::LyricsService;
-use crate::services::schedule::ScheduleService;
 use crate::voice::manager::VoiceManager;
 
 #[derive(Clone)]
@@ -36,9 +34,7 @@ pub struct AppState {
     pub voice_mgr: Arc<VoiceManager>,
     pub ingestion_svc: Arc<IngestionQueueService>,
     pub lyrics_svc: Arc<LyricsService>,
-    pub schedule_svc: Arc<ScheduleService>,
     pub http_client: Client,
-    pub discord_http: Arc<Http>,
     pub serenity_cache: Arc<Cache>,
     pub mobile_auth_pending: Arc<RwLock<HashMap<String, (String, Instant)>>>,
 }
@@ -103,11 +99,6 @@ pub fn create_router(state: AppState) -> Router {
             "/api/admin/youtube-cookies/verify",
             post(admin_routes::verify_youtube_cookies),
         )
-        .route("/api/guild/{guild_id}/members", get(schedule_routes::get_guild_members))
-        .route("/api/guild/{guild_id}/channels", get(schedule_routes::get_guild_channels))
-        .route("/api/schedule/{guild_id}", get(schedule_routes::get_schedule).post(schedule_routes::create_schedule))
-        .route("/api/schedule/{guild_id}/{event_id}", put(schedule_routes::update_schedule).delete(schedule_routes::delete_schedule))
-        .route("/api/schedule/{guild_id}/{event_id}/respond", post(schedule_routes::respond_schedule))
         .layer(cors)
         .layer(middleware::from_fn(track_request_latency))
         .layer(TraceLayer::new_for_http())

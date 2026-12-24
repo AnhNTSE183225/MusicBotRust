@@ -6,3 +6,4 @@ Cargo.lock
 *.sqlite*
 .DS_Store
 Thumbs.db
+CHECKLIST.md

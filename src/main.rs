@@ -18,7 +18,6 @@ use crate::api::AppState;
 use crate::config::AppConfig;
 use crate::services::ingestion::{IngestionQueueService, YtDlpMetadataExtractor};
 use crate::services::lyrics::LyricsService;
-use crate::services::schedule::ScheduleService;
 use crate::voice::manager::VoiceManager;
 use crate::voice::playback::VoiceManagerSink;
 
@@ -97,7 +96,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .register_songbird_with(songbird_manager.clone())
         .await?;
 
-    let discord_http = discord_client.http.clone();
     let serenity_cache = discord_client.cache.clone();
 
     // 5. Instantiate Core Voice Manager & Services
@@ -116,12 +114,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ingestion_svc.clone().start_workers();
 
     let lyrics_svc = Arc::new(LyricsService::new());
-    let schedule_svc = Arc::new(ScheduleService::new(
-        pool.clone(),
-        discord_http.clone(),
-        config.frontend_url.clone(),
-    ));
-    schedule_svc.clone().start_background_loop();
 
     // 6. Spawn Discord Gateway Task in Background
     tokio::spawn(async move {
@@ -137,9 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         voice_mgr,
         ingestion_svc,
         lyrics_svc,
-        schedule_svc,
         http_client: reqwest::Client::builder().build().unwrap_or_default(),
-        discord_http,
         serenity_cache,
         mobile_auth_pending: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };

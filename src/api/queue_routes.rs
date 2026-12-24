@@ -471,7 +471,6 @@ mod tests {
     use crate::models::{DiscordGuild, DiscordUser};
     use crate::services::ingestion::{IngestionQueueService, YtDlpMetadataExtractor};
     use crate::services::lyrics::LyricsService;
-    use crate::services::schedule::ScheduleService;
     use crate::voice::manager::VoiceManager;
     use crate::voice::playback::VoiceManagerSink;
 
@@ -499,7 +498,6 @@ mod tests {
         };
 
         let serenity_cache = Arc::new(serenity::all::Cache::default());
-        let discord_http = Arc::new(serenity::all::Http::new("test-token"));
         let songbird = songbird::Songbird::serenity();
         let voice_mgr = Arc::new(VoiceManager::new(
             songbird,
@@ -513,11 +511,6 @@ mod tests {
             Arc::new(VoiceManagerSink(voice_mgr.clone())),
         ));
         let lyrics_svc = Arc::new(LyricsService::new());
-        let schedule_svc = Arc::new(ScheduleService::new(
-            pool.clone(),
-            discord_http.clone(),
-            config.frontend_url.clone(),
-        ));
 
         let user = DiscordUser {
             id: "user-1".to_string(),
@@ -543,9 +536,7 @@ mod tests {
             voice_mgr,
             ingestion_svc,
             lyrics_svc,
-            schedule_svc,
             http_client: reqwest::Client::new(),
-            discord_http,
             serenity_cache,
             mobile_auth_pending: Arc::new(RwLock::new(HashMap::new())),
         }

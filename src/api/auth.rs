@@ -55,7 +55,7 @@ pub fn is_guild_owner(state: &AppState, session: &UserSession, guild_id: u64) ->
 }
 
 /// Single source of truth for guild administrator checks (global bot admin OR guild owner).
-/// Shared by `/api/guilds` (`is_admin` UI flag), vote-bypass controls, schedule edits,
+/// Shared by `/api/guilds` (`is_admin` UI flag), vote-bypass controls,
 /// and the compile-time `GuildAdmin` extractor so UI and backend enforcement can never drift.
 pub fn is_guild_admin(state: &AppState, session: &UserSession, guild_id: u64) -> bool {
     is_global_admin(state, &session.user.id) || is_guild_owner(state, session, guild_id)
@@ -219,7 +219,6 @@ mod tests {
     use crate::models::{DiscordGuild, DiscordUser};
     use crate::services::ingestion::{IngestionQueueService, YtDlpMetadataExtractor};
     use crate::services::lyrics::LyricsService;
-    use crate::services::schedule::ScheduleService;
     use crate::voice::manager::VoiceManager;
     use crate::voice::playback::VoiceManagerSink;
 
@@ -248,7 +247,6 @@ mod tests {
         };
 
         let serenity_cache = Arc::new(serenity::all::Cache::default());
-        let discord_http = Arc::new(serenity::all::Http::new("test-token"));
         let songbird = songbird::Songbird::serenity();
         let voice_mgr = Arc::new(VoiceManager::new(
             songbird,
@@ -262,11 +260,6 @@ mod tests {
             Arc::new(VoiceManagerSink(voice_mgr.clone())),
         ));
         let lyrics_svc = Arc::new(LyricsService::new());
-        let schedule_svc = Arc::new(ScheduleService::new(
-            pool.clone(),
-            discord_http.clone(),
-            config.frontend_url.clone(),
-        ));
 
         AppState {
             config,
@@ -274,9 +267,7 @@ mod tests {
             voice_mgr,
             ingestion_svc,
             lyrics_svc,
-            schedule_svc,
             http_client: reqwest::Client::new(),
-            discord_http,
             serenity_cache,
             mobile_auth_pending: Arc::new(RwLock::new(HashMap::new())),
         }

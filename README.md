@@ -18,8 +18,8 @@ High-performance Rust backend engine for **MusicBỏTúi** — a Discord voice m
 * **AI Auto-Queue & Community Key Pool (`src/services/ai.rs`)**
   * Powered by Google Gemini (`GEMINI_MODEL` / `ai.model`, defaulting to `gemini-3.8-flash`) with automatic `HTTP 404` model discovery via `/v1beta/models` + 6-hour caching if a model is deprecated.
   * Round-robin community Gemini API key pool stored in SQLite with health probing and automatic cooldown handling (`429` / `400` / `403`).
-* **Synchronized Lyrics & Discord Server Schedule (`src/services/lyrics.rs`, `src/services/schedule.rs`)**
-  * Fetches synced / syllable-level lyrics and manages recurring Discord server schedule events, RSVPs, and automated Discord reminders.
+* **Synchronized Lyrics (`src/services/lyrics.rs`)**
+  * Fetches synced / syllable-level lyrics for the currently playing track.
 * **Decoupled Production Observability (`systemd-journald` + `VictoriaLogs`)**
   * Structured JSON logging (`tracing-subscriber`) with `duration_ms` latency spans, panic hooks with debug symbols (`strip = "debuginfo"` + `RUST_BACKTRACE=1`), and inherited subprocess `stderr` shipped cleanly from `journald` to local `VictoriaLogs`.
 
@@ -37,10 +37,10 @@ MusicBot/
 └── src/
     ├── main.rs                # Entrypoint, tracing setup, panic hook, service startup
     ├── config.rs              # Profile-driven YAML + .env configuration loader
-    ├── models.rs              # Shared API, queue state, playlist, lyrics & schedule DTOs
-    ├── db.rs                  # SQLite WAL initialization, sessions, AI keys & schedule store
+    ├── models.rs              # Shared API, queue state, playlist & lyrics DTOs
+    ├── db.rs                  # SQLite WAL initialization, sessions & AI keys store
     ├── api/                   # Axum router, HTTP latency middleware & REST/SSE handlers
-    ├── services/              # yt-dlp/YouTube, Gemini AI, lyrics & schedule services
+    ├── services/              # yt-dlp/YouTube, Gemini AI & lyrics services
     └── voice/                 # Songbird voice manager & GuildMusicState machine
 ```
 
