@@ -370,6 +370,8 @@ impl GuildMusicState {
         mut snapshot: QueueResponseSnapshot,
         bot_connected: bool,
         required_votes: u32,
+        bot_channel_name: Option<String>,
+        listeners: Vec<crate::models::VoiceListener>,
     ) -> QueueStateResponse {
         let (effective_status, position) = Self::resolve_snapshot_live_status(
             snapshot.status,
@@ -410,6 +412,9 @@ impl GuildMusicState {
                 is_paused,
             },
             bot_connected,
+            bot_channel_name: if bot_connected { bot_channel_name } else { None },
+            listener_count: if bot_connected { listeners.len() as u32 } else { 0 },
+            listeners: if bot_connected { listeners } else { Vec::new() },
             position: if is_playing || is_paused { position } else { 0.0 },
             skip_votes: snapshot.skip_votes,
             skip_votes_required: required_votes,

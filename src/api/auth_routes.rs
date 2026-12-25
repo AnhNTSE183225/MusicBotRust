@@ -385,6 +385,8 @@ async fn build_fallback_guild_sessions(state: &AppState, session: &UserSession) 
             channel_id: None,
             channel_name: None,
             bot_connected,
+            bot_channel_name: None,
+            listener_count: 0,
             is_admin,
         });
     }
@@ -417,6 +419,13 @@ pub async fn get_guilds(
             continue;
         }
         let bot_connected = state.voice_mgr.is_connected(g_id.get()).await;
+        let (bot_channel_name, listener_count) = if bot_connected {
+            let active_cid = state.voice_mgr.get_active_channel_id(g_id.get()).await;
+            let (name, listeners) = state.voice_mgr.get_voice_listener_details(g_id.get(), active_cid);
+            (name, listeners.len() as u32)
+        } else {
+            (None, 0)
+        };
         let (guild_name, guild_icon, channel_id, channel_name) =
             resolve_cached_guild_details(&state, g_id, user_id_u64, user_guild_opt);
         let is_admin = is_guild_admin(&state, &session, g_id.get());
@@ -428,6 +437,8 @@ pub async fn get_guilds(
             channel_id,
             channel_name,
             bot_connected,
+            bot_channel_name,
+            listener_count,
             is_admin,
         });
     }

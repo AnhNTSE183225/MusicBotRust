@@ -71,6 +71,13 @@ pub struct AiAutoQueueState {
     pub ai_set_by_avatar: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceListener {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueStateResponse {
     pub status: PlaybackStatus,
@@ -83,6 +90,12 @@ pub struct QueueStateResponse {
     #[serde(flatten)]
     pub transport: PlaybackTransportFlags,
     pub bot_connected: bool,
+    #[serde(default)]
+    pub bot_channel_name: Option<String>,
+    #[serde(default)]
+    pub listener_count: u32,
+    #[serde(default)]
+    pub listeners: Vec<VoiceListener>,
     pub position: f64,
     pub skip_votes: u32,
     pub skip_votes_required: u32,
@@ -220,6 +233,10 @@ pub struct GuildSession {
     pub channel_id: Option<String>,
     pub channel_name: Option<String>,
     pub bot_connected: bool,
+    #[serde(default)]
+    pub bot_channel_name: Option<String>,
+    #[serde(default)]
+    pub listener_count: u32,
     pub is_admin: bool,
 }
 
@@ -299,6 +316,9 @@ mod tests {
                 is_paused: false,
             },
             bot_connected: true,
+            bot_channel_name: Some("General".to_string()),
+            listener_count: 0,
+            listeners: vec![],
             position: 12.5,
             skip_votes: 1,
             skip_votes_required: 2,

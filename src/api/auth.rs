@@ -61,6 +61,35 @@ pub fn is_guild_admin(state: &AppState, session: &UserSession, guild_id: u64) ->
     is_global_admin(state, &session.user.id) || is_guild_owner(state, session, guild_id)
 }
 
+/// Ensures the authenticated user is currently in a voice channel in `guild_id`.
+/// When the bot is already connected, the user must share the bot's voice channel.
+pub async fn ensure_user_in_voice(
+    state: &AppState,
+    user_id: &str,
+    guild_id: u64,
+) -> Result<u64, ApiRejection> {
+    let user_channel = crate::api::queue_routes::resolve_user_voice_channel(state, user_id, guild_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "detail": "Join a voice channel in this server to control playback." })),
+            )
+        })?;
+
+    if state.voice_mgr.is_connected(guild_id).await {
+        if let Some(bot_channel) = state.voice_mgr.get_active_channel_id(guild_id).await {
+            if bot_channel != user_channel {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "detail": "Join the same voice channel as the bot to control playback." })),
+                ));
+            }
+        }
+    }
+
+    Ok(user_channel)
+}
+
 pub async fn extract_session(
     headers: &HeaderMap,
     query: Option<&AuthQuery>,
@@ -204,7 +233,7 @@ impl FromRequestParts<AppState> for GuildAdmin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
@@ -222,6 +251,94 @@ mod tests {
     use crate::voice::manager::VoiceManager;
     use crate::voice::playback::VoiceManagerSink;
 
+    #[cfg(test)]
+    pub(crate) fn seed_test_voice_state(
+        cache: &serenity::all::Cache,
+        guild_id: u64,
+        channel_id: u64,
+        channel_name: &str,
+        users: &[(u64, &str)],
+    ) {
+        let channels = serde_json::json!([
+            {
+                "id": channel_id.to_string(),
+                "type": 2,
+                "guild_id": guild_id.to_string(),
+                "name": channel_name,
+                "position": 0,
+                "permission_overwrites": []
+            }
+        ]);
+        let members: Vec<serde_json::Value> = users
+            .iter()
+            .map(|(uid, name)| {
+                serde_json::json!({
+                    "user": {
+                        "id": uid.to_string(),
+                        "username": name,
+                        "discriminator": "0",
+                        "bot": false
+                    },
+                    "roles": [],
+                    "joined_at": "2024-01-01T00:00:00.000000+00:00",
+                    "deaf": false,
+                    "mute": false,
+                    "flags": 0
+                })
+            })
+            .collect();
+        let voice_states: Vec<serde_json::Value> = users
+            .iter()
+            .map(|(uid, _)| {
+                serde_json::json!({
+                    "user_id": uid.to_string(),
+                    "session_id": format!("sess-{}", uid),
+                    "channel_id": channel_id.to_string(),
+                    "deaf": false,
+                    "mute": false,
+                    "self_deaf": false,
+                    "self_mute": false,
+                    "self_video": false,
+                    "suppress": false
+                })
+            })
+            .collect();
+        let guild_val = serde_json::json!({
+            "id": guild_id.to_string(),
+            "name": "Test Guild",
+            "owner_id": "1",
+            "verification_level": 0,
+            "default_message_notifications": 0,
+            "explicit_content_filter": 0,
+            "roles": [],
+            "emojis": [],
+            "features": [],
+            "mfa_level": 0,
+            "system_channel_flags": 0,
+            "channels": channels,
+            "members": members,
+            "voice_states": voice_states,
+            "presences": [],
+            "threads": [],
+            "member_count": users.len(),
+            "nsfw_level": 0,
+            "premium_tier": 0,
+            "premium_progress_bar_enabled": false,
+            "afk_timeout": 300,
+            "preferred_locale": "en-US",
+            "large": false,
+            "joined_at": "2024-01-01T00:00:00.000000+00:00",
+            "stage_instances": [],
+            "guild_scheduled_events": [],
+            "stickers": []
+        });
+        let mut event: serenity::all::GuildCreateEvent =
+            serde_json::from_value(guild_val)
+                .expect("valid test GuildCreateEvent JSON");
+        // Cache::update reads GuildCreateEvent and populates guild, channels, members & voice_states
+        let _ = cache.update(&mut event);
+    }
+
     async fn build_test_state() -> AppState {
         let db_url = format!(
             "sqlite:file:musicbot_auth_test_{}?mode=memory&cache=shared",
@@ -234,7 +351,7 @@ mod tests {
             discord_client_id: "test-client".to_string(),
             discord_client_secret: "test-secret".to_string(),
             discord_profile: "DEV".to_string(),
-            admin_user_id: "admin-1".to_string(),
+            admin_user_id: "1001".to_string(),
             host: "127.0.0.1".to_string(),
             port: 0,
             frontend_url: "https://test.musicbot.invalid".to_string(),
@@ -308,10 +425,11 @@ mod tests {
     #[tokio::test]
     async fn volume_control_rejects_unauthenticated_and_non_admin_users() {
         let state = build_test_state().await;
+        seed_test_voice_state(&state.serenity_cache, 111, 555, "General", &[(999, "RegularListener")]);
         seed_session(
             &state,
             "tok-regular",
-            "user-999",
+            "999",
             "RegularListener",
             vec![DiscordGuild {
                 id: "111".to_string(),
@@ -347,11 +465,11 @@ mod tests {
     #[tokio::test]
     async fn volume_control_allows_global_admin_and_guild_owner_with_cross_guild_isolation() {
         let state = build_test_state().await;
-        seed_session(&state, "tok-global-admin", "admin-1", "BotAdmin", vec![]).await;
+        seed_session(&state, "tok-global-admin", "1001", "BotAdmin", vec![]).await;
         seed_session(
             &state,
             "tok-guild-owner",
-            "owner-111",
+            "1002",
             "GuildOwner",
             vec![DiscordGuild {
                 id: "111".to_string(),
@@ -365,7 +483,24 @@ mod tests {
 
         let app = create_router(state.clone());
 
-        // 1. Global bot admin -> 200 OK
+        // 0. Global admin NOT in voice channel -> 403 Forbidden (hardened voice guard)
+        let resp = app
+            .clone()
+            .oneshot(volume_request("111", Some("tok-global-admin"), 25))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Seed both users into voice channel 555 in guild 111
+        seed_test_voice_state(
+            &state.serenity_cache,
+            111,
+            555,
+            "General",
+            &[(1001, "BotAdmin"), (1002, "GuildOwner")],
+        );
+
+        // 1. Global bot admin in voice -> 200 OK
         let resp = app
             .clone()
             .oneshot(volume_request("111", Some("tok-global-admin"), 40))
@@ -374,7 +509,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(state.voice_mgr.get_queue_state(111).await.volume, 40);
 
-        // 2. Owner of guild 111 -> 200 OK on guild 111
+        // 2. Owner of guild 111 in voice -> 200 OK on guild 111
         let resp = app
             .clone()
             .oneshot(volume_request("111", Some("tok-guild-owner"), 55))
@@ -391,6 +526,22 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(state.voice_mgr.get_queue_state(222).await.volume, 75);
+    }
+
+    #[tokio::test]
+    async fn voice_listener_details_returns_channel_name_and_sorted_humans() {
+        let state = build_test_state().await;
+        seed_test_voice_state(
+            &state.serenity_cache,
+            111,
+            555,
+            "Cozy Lounge",
+            &[(2002, "Zoe"), (2001, "Alice")],
+        );
+        let (chan_name, listeners) = state.voice_mgr.get_voice_listener_details(111, Some(555));
+        assert_eq!(chan_name.as_deref(), Some("Cozy Lounge"));
+        let names: Vec<&str> = listeners.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["Alice", "Zoe"]);
     }
 
     #[tokio::test]

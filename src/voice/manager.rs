@@ -6,7 +6,7 @@ use songbird::Songbird;
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{error, info};
-use crate::models::{PlaybackStatus, QueueStateResponse};
+use crate::models::{PlaybackStatus, QueueStateResponse, VoiceListener};
 use crate::voice::state::GuildMusicState;
 
 #[derive(Copy, Clone)]
@@ -217,6 +217,45 @@ impl VoiceManager {
         participants
     }
 
+    pub fn get_voice_listener_details(
+        &self,
+        guild_id: u64,
+        channel_id: Option<u64>,
+    ) -> (Option<String>, Vec<VoiceListener>) {
+        let Some(cid) = channel_id else {
+            return (None, Vec::new());
+        };
+        let target_chan = ChannelId::new(cid);
+        let Some(guild) = self.cache.guild(GuildId::new(guild_id)) else {
+            return (None, Vec::new());
+        };
+
+        let channel_name = guild.channels.get(&target_chan).map(|ch| ch.name.clone());
+        let bot_id = self.cache.current_user().id;
+        let mut listeners = Vec::new();
+        for (uid, vs) in &guild.voice_states {
+            if vs.channel_id != Some(target_chan) || *uid == bot_id {
+                continue;
+            }
+            let member = vs.member.as_ref().or_else(|| guild.members.get(uid));
+            if member.map(|m| m.user.bot).unwrap_or(false) {
+                continue;
+            }
+            let name = member
+                .and_then(|m| m.nick.clone().or_else(|| m.user.global_name.clone()).or_else(|| Some(m.user.name.clone())))
+                .unwrap_or_else(|| "Listener".to_string());
+            let avatar = member
+                .and_then(|m| m.user.avatar.map(|a| format!("https://cdn.discordapp.com/avatars/{}/{}.png?size=64", uid, a)));
+            listeners.push(VoiceListener {
+                id: uid.to_string(),
+                name,
+                avatar,
+            });
+        }
+        listeners.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        (channel_name, listeners)
+    }
+
     pub fn calculate_required_votes(&self, participant_count: usize) -> u32 {
         if participant_count == 0 {
             return 1;
@@ -239,13 +278,13 @@ impl VoiceManager {
 
     pub async fn get_queue_state(&self, guild_id: u64) -> QueueStateResponse {
         let channel_id = self.get_active_channel_id(guild_id).await;
-        let participants = self.get_voice_participants(guild_id, channel_id);
-        let req_votes = self.calculate_required_votes(participants.len());
+        let (bot_channel_name, listeners) = self.get_voice_listener_details(guild_id, channel_id);
+        let req_votes = self.calculate_required_votes(listeners.len());
         let connected = self.is_connected(guild_id).await;
 
         let state_arc = self.get_or_create_state(guild_id).await;
         let snapshot = state_arc.read().await.snapshot_for_response();
-        GuildMusicState::build_response(snapshot, connected, req_votes).await
+        GuildMusicState::build_response(snapshot, connected, req_votes, bot_channel_name, listeners).await
     }
 
     async fn cast_vote(&self, guild_id: u64, user_id: u64, kind: VoteKind) -> (bool, u32, u32) {

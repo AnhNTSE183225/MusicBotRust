@@ -7,11 +7,10 @@ use axum::{
 use serde_json::json;
 use tracing::info;
 
-use crate::api::auth::{extract_session, is_global_admin, ApiRejection, AuthQuery, GlobalAdmin};
+use crate::api::auth::{ensure_user_in_voice, extract_session, is_global_admin, ApiRejection, AuthQuery, GlobalAdmin};
 use crate::api::playlist_routes::build_queued_song;
 use crate::api::queue_routes::{
-    add_song, build_requester_identity, ensure_voice_connected, resolve_user_voice_channel,
-    spawn_background_voice_join,
+    add_song, build_requester_identity, ensure_voice_connected, spawn_background_voice_join,
 };
 use crate::api::AppState;
 use crate::db;
@@ -78,14 +77,7 @@ pub async fn ai_confirm(
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
     let already_connected = state.voice_mgr.is_connected(gid_u64).await;
-    if !already_connected
-        && resolve_user_voice_channel(&state, &session.user.id, gid_u64).is_none()
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "You must be in a voice channel first to play music" })),
-        ));
-    }
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     let (requester_name, requester_avatar) = build_requester_identity(&session);
     let title = req
@@ -127,6 +119,7 @@ pub async fn ai_confirm_batch(
 ) -> Result<impl IntoResponse, ApiRejection> {
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     ensure_voice_connected(&state, &session.user.id, gid_u64).await?;
     let (requester_name, requester_avatar) = build_requester_identity(&session);
@@ -182,6 +175,7 @@ pub async fn set_autoqueue(
 ) -> Result<impl IntoResponse, ApiRejection> {
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     if cfg.enabled {
         ensure_voice_connected(&state, &session.user.id, gid_u64).await?;

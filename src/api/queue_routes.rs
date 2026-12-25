@@ -15,7 +15,7 @@ use serde_json::json;
 use serenity::all::{GuildId, UserId};
 use tracing::{error, info, warn};
 
-use crate::api::auth::{extract_session, is_guild_admin, ApiRejection, AuthQuery, GuildAdmin};
+use crate::api::auth::{ensure_user_in_voice, extract_session, is_guild_admin, ApiRejection, AuthQuery, GuildAdmin};
 use crate::api::AppState;
 use crate::models::{AddSongRequest, IndexRequest, Song, SongStatus, UserSession, VolumeRequest};
 
@@ -132,14 +132,7 @@ pub async fn add_song(
     }
 
     let already_connected = state.voice_mgr.is_connected(gid_u64).await;
-    if !already_connected
-        && resolve_user_voice_channel(&state, &session.user.id, gid_u64).is_none()
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "You must be in a voice channel first to play music" })),
-        ));
-    }
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     let (requester_name, requester_avatar) = build_requester_identity(&session);
     let queue_id = uuid::Uuid::new_v4().to_string();
@@ -247,6 +240,7 @@ pub async fn control_skip(
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
     let uid_u64: u64 = session.user.id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     let is_admin = is_guild_admin(&state, &session, gid_u64);
     let is_requester = state
@@ -277,8 +271,9 @@ pub async fn control_skipto(
     State(state): State<AppState>,
     Json(req): Json<IndexRequest>,
 ) -> Result<impl IntoResponse, ApiRejection> {
-    let _ = extract_session(&headers, Some(&q), &state).await?;
+    let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
     let _ = state
         .voice_mgr
         .skipto_target(gid_u64, req.queue_id.as_deref(), req.index.max(0) as usize)
@@ -293,8 +288,9 @@ pub async fn control_remove(
     State(state): State<AppState>,
     Json(req): Json<IndexRequest>,
 ) -> Result<impl IntoResponse, ApiRejection> {
-    let _ = extract_session(&headers, Some(&q), &state).await?;
+    let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
     if let Some(removed_qid) = state
         .voice_mgr
         .remove_target(gid_u64, req.queue_id.as_deref(), req.index.max(0) as usize)
@@ -311,8 +307,9 @@ pub async fn control_clear(
     Query(q): Query<AuthQuery>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiRejection> {
-    let _ = extract_session(&headers, Some(&q), &state).await?;
+    let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
     let removed_ids = state.voice_mgr.clear(gid_u64).await;
     state.ingestion_svc.cancel_jobs(&removed_ids);
     Ok(Json(json!({ "status": "success" })))
@@ -339,6 +336,7 @@ pub async fn control_stop(
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
     let uid_u64: u64 = session.user.id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     if is_guild_admin(&state, &session, gid_u64) {
         state.ingestion_svc.cancel_guild_jobs(gid_u64, &HashSet::new());
@@ -363,6 +361,7 @@ pub async fn control_pause(
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
     let uid_u64: u64 = session.user.id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     if is_guild_admin(&state, &session, gid_u64) {
         let _ = state.voice_mgr.pause(gid_u64).await;
@@ -385,6 +384,7 @@ pub async fn control_resume(
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
     let uid_u64: u64 = session.user.id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     if is_guild_admin(&state, &session, gid_u64) {
         let _ = state.voice_mgr.resume(gid_u64).await;
@@ -404,8 +404,9 @@ pub async fn control_loop(
     Query(q): Query<AuthQuery>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiRejection> {
-    let _ = extract_session(&headers, Some(&q), &state).await?;
+    let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
     let cur_state = state.voice_mgr.get_queue_state(gid_u64).await;
     let _ = state.voice_mgr.set_loop(gid_u64, !cur_state.loop_enabled).await;
     Ok(Json(json!({ "status": "success" })))
@@ -416,6 +417,7 @@ pub async fn control_volume(
     State(state): State<AppState>,
     Json(req): Json<VolumeRequest>,
 ) -> Result<impl IntoResponse, ApiRejection> {
+    ensure_user_in_voice(&state, &admin.session.user.id, admin.guild_id).await?;
     let clamped = req.volume.clamp(0, 200);
     info!(
         target: "musicbot::audio_control",
@@ -513,7 +515,7 @@ mod tests {
         let lyrics_svc = Arc::new(LyricsService::new());
 
         let user = DiscordUser {
-            id: "user-1".to_string(),
+            id: "2001".to_string(),
             username: "Alice".to_string(),
             discriminator: None,
             global_name: Some("Alice".to_string()),
@@ -563,7 +565,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"url":"lofi beats"}"#))
             .unwrap();
-        assert_eq!(app.oneshot(no_vc_req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.oneshot(no_vc_req).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -589,6 +591,15 @@ mod tests {
         state.voice_mgr.enqueue_placeholder(111, make_pending("qid-1", "First")).await;
         state.voice_mgr.enqueue_placeholder(111, make_pending("qid-2", "Second")).await;
         state.voice_mgr.enqueue_placeholder(111, make_pending("qid-3", "Third")).await;
+
+        // Seed Alice into voice channel 555 in guild 111
+        crate::api::auth::tests::seed_test_voice_state(
+            &state.serenity_cache,
+            111,
+            555,
+            "General",
+            &[(2001, "Alice")],
+        );
 
         let app = create_router(state.clone());
         // Pass stale index=1 alongside queue_id="qid-2" -> must remove "Second"

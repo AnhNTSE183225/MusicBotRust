@@ -6,7 +6,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::api::auth::{extract_session, ApiRejection, AuthQuery};
+use crate::api::auth::{ensure_user_in_voice, extract_session, ApiRejection, AuthQuery};
 use crate::api::queue_routes::{build_requester_identity, ensure_voice_connected};
 use crate::api::AppState;
 use crate::models::{AddPlaylistRequest, AddSongRequest, PlaylistPreviewRequest, Song, SongStatus};
@@ -100,6 +100,7 @@ pub async fn playlist_add(
 ) -> Result<impl IntoResponse, ApiRejection> {
     let session = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
+    ensure_user_in_voice(&state, &session.user.id, gid_u64).await?;
 
     ensure_voice_connected(&state, &session.user.id, gid_u64).await?;
     let (requester_name, requester_avatar) = build_requester_identity(&session);
