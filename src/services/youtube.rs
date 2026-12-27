@@ -28,12 +28,12 @@ pub fn is_youtube_link(query: &str) -> bool {
     re.is_match(&clean)
 }
 
-pub fn build_yt_music_search_url(query: &str) -> String {
-    let cleaned = sanitize_query(query);
-    format!(
-        "https://music.youtube.com/search?q={}#songs",
-        url::form_urlencoded::byte_serialize(cleaned.as_bytes()).collect::<String>()
-    )
+pub fn resolve_metadata_target(clean: &str) -> String {
+    if is_youtube_link(clean) {
+        clean.to_string()
+    } else {
+        format!("ytsearch1:{}", clean)
+    }
 }
 
 pub(crate) fn is_rate_limit_or_bot_check(raw_err: &str) -> bool {
@@ -85,9 +85,16 @@ pub struct StreamStrategy {
     pub format_spec: &'static str,
 }
 
-/// Ordered metadata strategies: let yt-dlp's built-in client chain run first (local JS only when cookies are used),
-/// then allow remote EJS challenge solver download from GitHub, then explicit web/android fallbacks.
+/// Ordered metadata strategies: try `visionos` first (bypasses the ~6s Deno JS challenge
+/// while returning opus format 251), then fall back to yt-dlp's default/EJS/web/android chain.
 pub const METADATA_STRATEGIES: &[StreamStrategy] = &[
+    StreamStrategy {
+        label: "visionos",
+        player_clients: Some("visionos"),
+        use_js_runtime: false,
+        allow_remote_ejs: false,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
     StreamStrategy {
         label: "default",
         player_clients: None,
@@ -120,6 +127,13 @@ pub const METADATA_STRATEGIES: &[StreamStrategy] = &[
 
 /// Ordered yt-dlp pipe strategies tried sequentially when direct ffmpeg fails (e.g. HTTP 403 / SABR).
 pub const PIPE_STREAM_STRATEGIES: &[StreamStrategy] = &[
+    StreamStrategy {
+        label: "visionos",
+        player_clients: Some("visionos"),
+        use_js_runtime: false,
+        allow_remote_ejs: false,
+        format_spec: AUDIO_FORMAT_SPEC,
+    },
     StreamStrategy {
         label: "default",
         player_clients: None,
@@ -159,6 +173,16 @@ pub const PIPE_STREAM_STRATEGIES: &[StreamStrategy] = &[
 
 static DETECTED_JS_RUNTIMES: OnceLock<Vec<&'static str>> = OnceLock::new();
 
+pub(crate) fn probe_cli_version(bin: &str) -> bool {
+    std::process::Command::new(bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn detect_js_runtimes() -> &'static [&'static str] {
     DETECTED_JS_RUNTIMES
         .get_or_init(|| {
@@ -170,14 +194,7 @@ fn detect_js_runtimes() -> &'static [&'static str] {
             ];
             let mut found = Vec::new();
             for &(runtime_name, bin) in CANDIDATES {
-                let ok = std::process::Command::new(bin)
-                    .arg("--version")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if ok {
+                if probe_cli_version(bin) {
                     found.push(runtime_name);
                 }
             }
@@ -275,10 +292,11 @@ async fn run_ytdlp_dump_json(
     if let Some(clients) = strategy.player_clients {
         cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
     }
-    if strategy.use_js_runtime || cookies_path.is_some() {
+    if strategy.use_js_runtime {
         cmd.args(js_runtime_cli_args(strategy.allow_remote_ejs));
     }
     let output = cmd
+        .arg("--")
         .arg(target)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -286,6 +304,39 @@ async fn run_ytdlp_dump_json(
         .output()
         .await?;
     Ok(output)
+}
+
+async fn run_metadata_strategy(
+    target: &str,
+    strategy: &StreamStrategy,
+    cookies_path: Option<&Path>,
+) -> Result<(serde_json::Value, &'static str), String> {
+    use crate::services::ytdlp_worker::{extract_metadata_warm, WorkerExtractOutcome};
+
+    let runtimes = detect_js_runtimes();
+    match extract_metadata_warm(target, strategy, runtimes, cookies_path).await {
+        WorkerExtractOutcome::Ok(val) => return Ok((val, "warm_worker")),
+        WorkerExtractOutcome::ExtractionError(err) => return Err(err),
+        WorkerExtractOutcome::WorkerUnavailable(reason) => {
+            warn!(
+                target: "musicbot::youtube",
+                client = strategy.label,
+                "[YouTube] Warm worker unavailable ({}), falling back to CLI yt-dlp",
+                reason
+            );
+        }
+    }
+
+    let output = run_ytdlp_dump_json(target, strategy, cookies_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        let json_str = String::from_utf8_lossy(&output.stdout);
+        let val: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
+        Ok((val, "cli_fallback"))
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
 }
 
 async fn fetch_direct_metadata(
@@ -296,125 +347,51 @@ async fn fetch_direct_metadata(
     let mut last_err = String::new();
 
     for strategy in METADATA_STRATEGIES {
-        let output = run_ytdlp_dump_json(target, strategy, cookies_path.as_deref()).await?;
+        let outcome = run_metadata_strategy(target, strategy, cookies_path.as_deref()).await;
         let duration_ms = started.elapsed().as_millis() as u64;
-        if output.status.success() {
-            let json_str = String::from_utf8_lossy(&output.stdout);
-            let val: serde_json::Value = serde_json::from_str(&json_str)?;
-            let has_stream_url = val.get("url").and_then(|v| v.as_str()).is_some();
-            info!(
-                target: "musicbot::youtube",
-                duration_ms = duration_ms,
-                client = strategy.label,
-                has_stream_url = has_stream_url,
-                cookies_configured = cookies_path.is_some(),
-                query = %target,
-                "[YouTube] Extracted direct metadata in {}ms (strategy={}, cached_stream={})",
-                duration_ms,
-                strategy.label,
-                has_stream_url
-            );
-            if cookies_path.is_some() {
-                crate::services::youtube_cookies::record_cookie_auth_success();
+        match outcome {
+            Ok((val, engine)) => {
+                let has_stream_url = val.get("url").and_then(|v| v.as_str()).is_some();
+                info!(
+                    target: "musicbot::youtube",
+                    duration_ms = duration_ms,
+                    client = strategy.label,
+                    engine = engine,
+                    has_stream_url = has_stream_url,
+                    cookies_configured = cookies_path.is_some(),
+                    query = %target,
+                    "[YouTube] Extracted direct metadata in {}ms (strategy={}, engine={}, cached_stream={})",
+                    duration_ms,
+                    strategy.label,
+                    engine,
+                    has_stream_url
+                );
+                if cookies_path.is_some() {
+                    crate::services::youtube_cookies::record_cookie_auth_success();
+                }
+                return Ok(val);
             }
-            return Ok(val);
-        }
-
-        last_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        warn!(
-            target: "musicbot::youtube",
-            duration_ms = duration_ms,
-            query = %target,
-            client = strategy.label,
-            "[YouTube] Metadata strategy '{}' failed: {}",
-            strategy.label,
-            last_err
-        );
-        // Avoid hammering YouTube with additional retries when the IP is already 429/bot-checked.
-        if is_rate_limit_or_bot_check(&last_err) {
-            crate::services::youtube_cookies::record_cookie_auth_failure(&last_err);
-            break;
+            Err(err) => {
+                last_err = err;
+                warn!(
+                    target: "musicbot::youtube",
+                    duration_ms = duration_ms,
+                    query = %target,
+                    client = strategy.label,
+                    "[YouTube] Metadata strategy '{}' failed: {}",
+                    strategy.label,
+                    last_err
+                );
+                // Avoid hammering YouTube with additional retries when the IP is already 429/bot-checked.
+                if is_rate_limit_or_bot_check(&last_err) {
+                    crate::services::youtube_cookies::record_cookie_auth_failure(&last_err);
+                    break;
+                }
+            }
         }
     }
 
     Err(format_unavailable_reason(&last_err).into())
-}
-
-async fn search_yt_music(query: &str) -> Option<String> {
-    let ytm_url = build_yt_music_search_url(query);
-    let fut = async {
-        let mut cmd = Command::new("yt-dlp");
-        cmd.arg("--dump-single-json")
-            .arg("--flat-playlist")
-            .args(["--playlist-end", "5"])
-            .arg("--no-warnings");
-        if let Some(cookies) = resolve_youtube_cookies_path() {
-            cmd.arg("--cookies").arg(cookies);
-        }
-        let output = cmd
-            .arg(&ytm_url)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let json_str = String::from_utf8_lossy(&output.stdout);
-        let val: serde_json::Value = serde_json::from_str(&json_str).ok()?;
-        let entries = val.get("entries")?.as_array()?;
-
-        for e in entries {
-            let u = e.get("url").and_then(|v| v.as_str()).unwrap_or_default();
-            if u.contains("/browse/") {
-                continue;
-            }
-            if let Some(id) = e.get("id").and_then(|v| v.as_str()) {
-                if !id.is_empty() {
-                    return Some(format!("https://www.youtube.com/watch?v={}", id));
-                }
-            }
-            if u.contains("watch?v=") || u.contains("youtu.be/") {
-                return Some(u.to_string());
-            }
-        }
-        None
-    };
-
-    tokio::time::timeout(tokio::time::Duration::from_secs(6), fut)
-        .await
-        .ok()
-        .flatten()
-}
-
-async fn resolve_search_target(clean: &str) -> String {
-    let search_started = Instant::now();
-    match search_yt_music(clean).await {
-        Some(url) => {
-            info!(
-                target: "musicbot::youtube",
-                duration_ms = search_started.elapsed().as_millis() as u64,
-                query = %clean,
-                "[YouTube] YTM search resolved in {}ms",
-                search_started.elapsed().as_millis()
-            );
-            url
-        }
-        None => {
-            warn!(
-                target: "musicbot::youtube",
-                duration_ms = search_started.elapsed().as_millis() as u64,
-                query = %clean,
-                "[YouTube] YTM search fallback to ytsearch1 after {}ms",
-                search_started.elapsed().as_millis()
-            );
-            format!("ytsearch1:{}", clean)
-        }
-    }
 }
 
 fn song_from_metadata_json(
@@ -429,12 +406,15 @@ fn song_from_metadata_json(
         .and_then(|v| v.as_str())
         .unwrap_or("Unknown Title")
         .to_string();
-    let artist = val
-        .get("artist")
-        .or_else(|| val.get("uploader"))
-        .or_else(|| val.get("channel"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let artist = ["artist", "uploader", "channel"]
+        .into_iter()
+        .find_map(|field| {
+            val.get(field)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
     let thumbnail = val.get("thumbnail").and_then(|v| v.as_str()).map(|s| s.to_string());
     let duration = val.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let webpage_url = val
@@ -480,11 +460,7 @@ pub async fn extract_song_metadata(
     let started = Instant::now();
     let clean = sanitize_query(query);
 
-    let target = if is_youtube_link(&clean) {
-        clean
-    } else {
-        resolve_search_target(&clean).await
-    };
+    let target = resolve_metadata_target(&clean);
     let val = fetch_direct_metadata(&target).await?;
     let song = song_from_metadata_json(&val, query, requester_id, requester_name, requester_avatar);
 
@@ -543,5 +519,50 @@ mod tests {
             format_unavailable_reason("ERROR: [youtube] IrpAOQT-JqA: Sign in to confirm you\u{2019}re not a bot."),
             "YouTube rate-limited or bot-checked this server (HTTP 429). Configure data/youtube_cookies.txt or retry shortly."
         );
+    }
+
+    #[test]
+    fn resolve_metadata_target_uses_single_pass_ytsearch1_for_text() {
+        assert_eq!(
+            resolve_metadata_target("love me like you little mix"),
+            "ytsearch1:love me like you little mix"
+        );
+        assert_eq!(
+            resolve_metadata_target("https://www.youtube.com/watch?v=1WpoKRnoPRU"),
+            "https://www.youtube.com/watch?v=1WpoKRnoPRU"
+        );
+    }
+
+    #[test]
+    fn strategies_try_visionos_first_without_js_runtime() {
+        assert_eq!(METADATA_STRATEGIES[0].label, "visionos");
+        assert!(!METADATA_STRATEGIES[0].use_js_runtime);
+        assert_eq!(METADATA_STRATEGIES[0].player_clients, Some("visionos"));
+        assert!(METADATA_STRATEGIES.iter().any(|s| s.label == "default+ejs" && s.use_js_runtime));
+
+        assert_eq!(PIPE_STREAM_STRATEGIES[0].label, "visionos");
+        assert!(!PIPE_STREAM_STRATEGIES[0].use_js_runtime);
+        assert!(PIPE_STREAM_STRATEGIES.iter().any(|s| s.label == "default+ejs" && s.use_js_runtime));
+    }
+
+    #[test]
+    fn song_from_metadata_json_falls_back_past_null_or_blank_artist() {
+        let null_artist = serde_json::json!({
+            "title": "Love Me Like You",
+            "artist": null,
+            "uploader": "Little Mix",
+            "channel": "Little Mix Channel"
+        });
+        let song1 = song_from_metadata_json(&null_artist, "https://youtu.be/1", None, None, None);
+        assert_eq!(song1.artist.as_deref(), Some("Little Mix"));
+
+        let blank_artist = serde_json::json!({
+            "title": "Love Me Like You",
+            "artist": "   ",
+            "uploader": null,
+            "channel": "Little Mix Channel"
+        });
+        let song2 = song_from_metadata_json(&blank_artist, "https://youtu.be/1", None, None, None);
+        assert_eq!(song2.artist.as_deref(), Some("Little Mix Channel"));
     }
 }

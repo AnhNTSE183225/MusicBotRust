@@ -4,3 +4,4 @@ pub mod lyrics;
 pub mod youtube;
 pub mod youtube_cookies;
 pub mod youtube_preview;
+pub mod ytdlp_worker;

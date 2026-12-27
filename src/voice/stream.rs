@@ -74,7 +74,7 @@ fn spawn_ytdlp_ffmpeg_pipeline(
     if let Some(clients) = strategy.player_clients {
         ytdl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", clients)]);
     }
-    if strategy.use_js_runtime || cookies_path.is_some() {
+    if strategy.use_js_runtime {
         ytdl_cmd.args(js_runtime_cli_args(strategy.allow_remote_ejs));
     }
     let mut ytdl = ytdl_cmd
@@ -84,6 +84,7 @@ fn spawn_ytdlp_ffmpeg_pipeline(
             "-f",
             strategy.format_spec,
             "--no-warnings",
+            "--",
             song_url,
         ])
         .stdout(Stdio::piped())
