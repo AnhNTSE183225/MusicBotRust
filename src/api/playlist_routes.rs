@@ -11,27 +11,29 @@ use crate::api::queue_routes::{build_requester_identity, ensure_voice_connected}
 use crate::api::AppState;
 use crate::models::{AddPlaylistRequest, AddSongRequest, PlaylistPreviewRequest, Song, SongStatus};
 
-pub fn build_queued_song(
-    url: String,
-    title: String,
-    artist: Option<String>,
-    thumbnail: Option<String>,
-    duration: f64,
-    user_id: &str,
-    requester_name: &str,
-    requester_avatar: &Option<String>,
-) -> Song {
+pub struct QueuedSongInput<'a> {
+    pub url: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub thumbnail: Option<String>,
+    pub duration: f64,
+    pub user_id: &'a str,
+    pub requester_name: &'a str,
+    pub requester_avatar: &'a Option<String>,
+}
+
+pub fn build_queued_song(input: QueuedSongInput<'_>) -> Song {
     Song {
-        url,
-        title,
-        artist,
-        thumbnail,
-        duration,
+        url: input.url,
+        title: input.title,
+        artist: input.artist,
+        thumbnail: input.thumbnail,
+        duration: input.duration,
         status: SongStatus::Ready,
-        requester_id: Some(user_id.to_string()),
-        requester_name: Some(requester_name.to_string()),
-        requester_avatar: requester_avatar.clone(),
-        requester_handle: Some(requester_name.to_string()),
+        requester_id: Some(input.user_id.to_string()),
+        requester_name: Some(input.requester_name.to_string()),
+        requester_avatar: input.requester_avatar.clone(),
+        requester_handle: Some(input.requester_name.to_string()),
         queue_id: Some(uuid::Uuid::new_v4().to_string()),
         error: None,
         stream_url: None,
@@ -58,16 +60,16 @@ fn songs_from_track_requests(
             if track_idx < start || track_idx > end {
                 return None;
             }
-            Some(build_queued_song(
-                t.url,
-                t.title.unwrap_or_else(|| format!("Track {}", track_idx)),
-                t.artist,
-                t.thumbnail,
-                t.duration.unwrap_or(0.0),
+            Some(build_queued_song(QueuedSongInput {
+                url: t.url,
+                title: t.title.unwrap_or_else(|| format!("Track {}", track_idx)),
+                artist: t.artist,
+                thumbnail: t.thumbnail,
+                duration: t.duration.unwrap_or(0.0),
                 user_id,
                 requester_name,
                 requester_avatar,
-            ))
+            }))
         })
         .collect()
 }
@@ -134,16 +136,16 @@ pub async fn playlist_add(
                 idx >= start && idx <= end
             })
             .map(|t| {
-                build_queued_song(
-                    t.url,
-                    t.title,
-                    Some(t.artist),
-                    Some(t.thumbnail),
-                    t.duration,
-                    &session.user.id,
-                    &requester_name,
-                    &requester_avatar,
-                )
+                build_queued_song(QueuedSongInput {
+                    url: t.url,
+                    title: t.title,
+                    artist: Some(t.artist),
+                    thumbnail: Some(t.thumbnail),
+                    duration: t.duration,
+                    user_id: &session.user.id,
+                    requester_name: &requester_name,
+                    requester_avatar: &requester_avatar,
+                })
             })
             .collect()
     } else {

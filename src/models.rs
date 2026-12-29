@@ -37,20 +37,15 @@ pub struct Song {
     pub stream_user_agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaybackStatus {
+    #[default]
     Disconnected,
     Idle,
     Loading,
     Playing,
     Paused,
-}
-
-impl Default for PlaybackStatus {
-    fn default() -> Self {
-        PlaybackStatus::Disconnected
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

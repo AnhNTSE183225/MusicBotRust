@@ -8,7 +8,7 @@ use serde_json::json;
 use tracing::info;
 
 use crate::api::auth::{ensure_user_in_voice, extract_session, is_global_admin, ApiRejection, AuthQuery, GlobalAdmin};
-use crate::api::playlist_routes::build_queued_song;
+use crate::api::playlist_routes::{build_queued_song, QueuedSongInput};
 use crate::api::queue_routes::{
     add_song, build_requester_identity, ensure_voice_connected, spawn_background_voice_join,
 };
@@ -83,16 +83,16 @@ pub async fn ai_confirm(
     let title = req
         .title
         .unwrap_or_else(|| "YouTube Track".to_string());
-    let song = build_queued_song(
-        req.url,
+    let song = build_queued_song(QueuedSongInput {
+        url: req.url,
         title,
-        req.artist,
-        req.thumbnail,
-        req.duration.unwrap_or(0.0),
-        &session.user.id,
-        &requester_name,
-        &requester_avatar,
-    );
+        artist: req.artist,
+        thumbnail: req.thumbnail,
+        duration: req.duration.unwrap_or(0.0),
+        user_id: &session.user.id,
+        requester_name: &requester_name,
+        requester_avatar: &requester_avatar,
+    });
     let queue_id = song.queue_id.clone();
 
     let _ = state.voice_mgr.enqueue_batch(gid_u64, vec![song]).await;
@@ -128,16 +128,16 @@ pub async fn ai_confirm_batch(
         .songs
         .into_iter()
         .map(|s| {
-            build_queued_song(
-                s.url,
-                s.title.unwrap_or_else(|| "YouTube Track".to_string()),
-                s.artist,
-                s.thumbnail,
-                s.duration.unwrap_or(0.0),
-                &session.user.id,
-                &requester_name,
-                &requester_avatar,
-            )
+            build_queued_song(QueuedSongInput {
+                url: s.url,
+                title: s.title.unwrap_or_else(|| "YouTube Track".to_string()),
+                artist: s.artist,
+                thumbnail: s.thumbnail,
+                duration: s.duration.unwrap_or(0.0),
+                user_id: &session.user.id,
+                requester_name: &requester_name,
+                requester_avatar: &requester_avatar,
+            })
         })
         .collect();
 
@@ -255,14 +255,16 @@ pub async fn contribute_gemini_key(
 
     let key_id = db::add_gemini_key(
         &state.pool,
-        key,
-        &session.user.id,
-        &session.user.username,
-        session.user.avatar.as_deref(),
-        &probe.status,
-        &probe.message,
-        probe.retry_delay,
-        is_active,
+        db::NewGeminiKey {
+            api_key: key,
+            user_id: &session.user.id,
+            username: &session.user.username,
+            avatar: session.user.avatar.as_deref(),
+            status: &probe.status,
+            status_msg: &probe.message,
+            cooldown_secs: probe.retry_delay,
+            is_active,
+        },
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e.to_string() }))))?;

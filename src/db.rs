@@ -22,22 +22,14 @@ pub fn mask_key(key: &str) -> String {
     }
 }
 
-pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
-    if let Some(parent) = Path::new("data").canonicalize().ok() {
-        let _ = fs::create_dir_all(parent);
-    } else {
-        let _ = fs::create_dir_all("data");
-    }
+async fn configure_pragmas(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("PRAGMA journal_mode=WAL;").execute(pool).await?;
+    sqlx::query("PRAGMA synchronous=NORMAL;").execute(pool).await?;
+    sqlx::query("PRAGMA busy_timeout=10000;").execute(pool).await?;
+    Ok(())
+}
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(10)
-        .connect(database_url)
-        .await?;
-
-    sqlx::query("PRAGMA journal_mode=WAL;").execute(&pool).await?;
-    sqlx::query("PRAGMA synchronous=NORMAL;").execute(&pool).await?;
-    sqlx::query("PRAGMA busy_timeout=10000;").execute(&pool).await?;
-
+async fn create_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS sessions (
@@ -100,37 +92,59 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
         );
         "#,
     )
-    .execute(&pool)
+    .execute(pool)
     .await?;
+    Ok(())
+}
 
-    // Import from data/gemini_keys.txt if exists
-    if Path::new("data/gemini_keys.txt").exists() {
-        if let Ok(keys_content) = fs::read_to_string("data/gemini_keys.txt") {
-            let now = now_sec();
-            for line in keys_content.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    let parts: Vec<&str> = trimmed.split('#').collect();
-                    let key = parts[0].trim();
-                    let user_id = parts.get(1).map(|s| s.trim()).unwrap_or("system");
-                    let user_name = parts.get(2).map(|s| s.trim()).unwrap_or("System Contributor");
-                    let _ = sqlx::query(
-                        r#"
-                        INSERT OR IGNORE INTO gemini_keys 
-                        (api_key, added_by_user_id, added_by_username, added_at, is_active, status)
-                        VALUES (?, ?, ?, ?, 1, 'healthy')
-                        "#,
-                    )
-                    .bind(key)
-                    .bind(user_id)
-                    .bind(user_name)
-                    .bind(now)
-                    .execute(&pool)
-                    .await;
-                }
-            }
-        }
+async fn import_gemini_keys_file(pool: &SqlitePool) {
+    if !Path::new("data/gemini_keys.txt").exists() {
+        return;
     }
+    let Ok(keys_content) = fs::read_to_string("data/gemini_keys.txt") else {
+        return;
+    };
+    let now = now_sec();
+    for line in keys_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('#').collect();
+        let key = parts[0].trim();
+        let user_id = parts.get(1).map(|s| s.trim()).unwrap_or("system");
+        let user_name = parts.get(2).map(|s| s.trim()).unwrap_or("System Contributor");
+        let _ = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO gemini_keys 
+            (api_key, added_by_user_id, added_by_username, added_at, is_active, status)
+            VALUES (?, ?, ?, ?, 1, 'healthy')
+            "#,
+        )
+        .bind(key)
+        .bind(user_id)
+        .bind(user_name)
+        .bind(now)
+        .execute(pool)
+        .await;
+    }
+}
+
+pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    if let Ok(parent) = Path::new("data").canonicalize() {
+        let _ = fs::create_dir_all(parent);
+    } else {
+        let _ = fs::create_dir_all("data");
+    }
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(10)
+        .connect(database_url)
+        .await?;
+
+    configure_pragmas(&pool).await?;
+    create_tables(&pool).await?;
+    import_gemini_keys_file(&pool).await;
 
     Ok(pool)
 }
@@ -250,19 +264,27 @@ pub async fn get_all_gemini_keys_for_display(pool: &SqlitePool) -> Vec<GeminiKey
         .collect()
 }
 
+pub struct NewGeminiKey<'a> {
+    pub api_key: &'a str,
+    pub user_id: &'a str,
+    pub username: &'a str,
+    pub avatar: Option<&'a str>,
+    pub status: &'a str,
+    pub status_msg: &'a str,
+    pub cooldown_secs: f64,
+    pub is_active: bool,
+}
+
 pub async fn add_gemini_key(
     pool: &SqlitePool,
-    api_key: &str,
-    user_id: &str,
-    username: &str,
-    avatar: Option<&str>,
-    status: &str,
-    status_msg: &str,
-    cooldown_secs: f64,
-    is_active: bool,
+    entry: NewGeminiKey<'_>,
 ) -> Result<i64, sqlx::Error> {
     let now = now_sec();
-    let cooldown_until = if cooldown_secs > 0.0 { now + cooldown_secs } else { 0.0 };
+    let cooldown_until = if entry.cooldown_secs > 0.0 {
+        now + entry.cooldown_secs
+    } else {
+        0.0
+    };
 
     let res = sqlx::query(
         r#"
@@ -275,14 +297,14 @@ pub async fn add_gemini_key(
             is_active = excluded.is_active
         "#,
     )
-    .bind(api_key)
-    .bind(user_id)
-    .bind(username)
-    .bind(avatar)
+    .bind(entry.api_key)
+    .bind(entry.user_id)
+    .bind(entry.username)
+    .bind(entry.avatar)
     .bind(now)
-    .bind(if is_active { 1 } else { 0 })
-    .bind(status)
-    .bind(status_msg)
+    .bind(if entry.is_active { 1 } else { 0 })
+    .bind(entry.status)
+    .bind(entry.status_msg)
     .bind(cooldown_until)
     .execute(pool)
     .await?;

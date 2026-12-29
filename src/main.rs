@@ -30,24 +30,13 @@ impl EventHandler for BotEventHandler {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // 1. Load Configuration (emit explicit stderr on failure so journald captures early boot errors)
-    let config = match AppConfig::load() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("[Startup Error] Failed to load configuration: {:?}", e);
-            return Err(e);
-        }
-    };
-    crate::services::ai::configure_default_model(&config.ai_model);
-
-    // 2. Initialize Tracing with profile-aware level & format (JSON in PROD for VictoriaLogs LogsQL)
-    let default_filter = if config.discord_profile == "DEV" || config.log_level.to_uppercase() == "DEBUG" {
-        "musicbot=debug,tower_http=debug,axum=debug,songbird=info"
-    } else {
-        "musicbot=info,tower_http=info,songbird=info"
-    };
+fn init_tracing(config: &AppConfig) {
+    let default_filter =
+        if config.discord_profile == "DEV" || config.log_level.to_uppercase() == "DEBUG" {
+            "musicbot=debug,tower_http=debug,axum=debug,songbird=info"
+        } else {
+            "musicbot=info,tower_http=info,songbird=info"
+        };
 
     let env_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_string());
     let use_json = config.discord_profile == "PROD"
@@ -71,35 +60,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .with(tracing_subscriber::fmt::layer())
             .init();
     }
+}
 
-    install_panic_hook();
-
-    info!("Starting MusicBot (Rust Engine)...");
-    info!("Active Discord Profile: {}", config.discord_profile);
-    info!("Log Level: {}", config.log_level);
-    info!("API Listening on {}:{}", config.host, config.port);
-    crate::services::youtube::log_ytdlp_runtime_diagnostics();
-    tokio::spawn(crate::services::ytdlp_worker::warm_up_worker());
-
-    // 3. Initialize SQLite Database
-    let pool = db::init_db(&config.database_url).await?;
-    info!("Database initialized at {}", config.database_url);
-
-    // 4. Initialize Serenity + Songbird Client
+async fn build_app_router(
+    config: &AppConfig,
+    pool: sqlx::SqlitePool,
+) -> Result<(axum::Router, Client), Box<dyn std::error::Error + Send + Sync>> {
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::GUILD_MEMBERS;
 
     let songbird_manager = songbird::Songbird::serenity();
-
-    let mut discord_client = Client::builder(&config.discord_token, intents)
+    let discord_client = Client::builder(&config.discord_token, intents)
         .event_handler(BotEventHandler)
         .register_songbird_with(songbird_manager.clone())
         .await?;
 
     let serenity_cache = discord_client.cache.clone();
-
-    // 5. Instantiate Core Voice Manager & Services
     let voice_mgr = Arc::new(VoiceManager::new(
         songbird_manager,
         serenity_cache.clone(),
@@ -115,15 +92,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ingestion_svc.clone().start_workers();
 
     let lyrics_svc = Arc::new(LyricsService::new());
-
-    // 6. Spawn Discord Gateway Task in Background
-    tokio::spawn(async move {
-        if let Err(e) = discord_client.start().await {
-            error!("[Discord] Client runtime error: {:?}", e);
-        }
-    });
-
-    // 7. Initialize and Start Axum Web Server
     let app_state = AppState {
         config: config.clone(),
         pool,
@@ -135,7 +103,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         mobile_auth_pending: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
-    let router = api::create_router(app_state);
+    Ok((api::create_router(app_state), discord_client))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = match AppConfig::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("[Startup Error] Failed to load configuration: {:?}", e);
+            return Err(e);
+        }
+    };
+    crate::services::ai::configure_default_model(&config.ai_model);
+
+    init_tracing(&config);
+    install_panic_hook();
+
+    info!("Starting MusicBot (Rust Engine)...");
+    info!("Active Discord Profile: {}", config.discord_profile);
+    info!("Log Level: {}", config.log_level);
+    info!("API Listening on {}:{}", config.host, config.port);
+    crate::services::youtube::log_ytdlp_runtime_diagnostics();
+    tokio::spawn(crate::services::ytdlp_worker::warm_up_worker());
+
+    let pool = db::init_db(&config.database_url).await?;
+    info!("Database initialized at {}", config.database_url);
+
+    let (router, mut discord_client) = build_app_router(&config, pool).await?;
+
+    tokio::spawn(async move {
+        if let Err(e) = discord_client.start().await {
+            error!("[Discord] Client runtime error: {:?}", e);
+        }
+    });
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = match tokio::net::TcpListener::bind(addr).await {

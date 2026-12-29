@@ -71,7 +71,7 @@ impl VoiceManager {
     }
 
     pub fn subscribe_notify(&self, guild_id: u64) -> Arc<Notify> {
-        let mut map = self.notifiers.lock().expect("voice notifiers mutex poisoned");
+        let mut map = self.notifiers.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(guild_id)
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
@@ -79,7 +79,7 @@ impl VoiceManager {
 
     pub fn notify_state_changed(&self, guild_id: u64) {
         let notifier = {
-            let map = self.notifiers.lock().expect("voice notifiers mutex poisoned");
+            let map = self.notifiers.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&guild_id).cloned()
         };
         if let Some(n) = notifier {
@@ -88,7 +88,7 @@ impl VoiceManager {
     }
 
     pub fn get_join_lock(&self, guild_id: u64) -> Arc<Mutex<()>> {
-        let mut map = self.join_locks.lock().expect("voice join locks mutex poisoned");
+        let mut map = self.join_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(guild_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -252,7 +252,7 @@ impl VoiceManager {
                 avatar,
             });
         }
-        listeners.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        listeners.sort_by_key(|a| a.name.to_lowercase());
         (channel_name, listeners)
     }
 
