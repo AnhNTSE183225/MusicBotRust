@@ -91,6 +91,12 @@ async fn build_app_router(
     ));
     ingestion_svc.clone().start_workers();
 
+    let persisted_theme = db::get_bot_setting(&pool, api::admin_routes::ACTIVE_THEME_SETTING_KEY)
+        .await
+        .filter(|value| api::admin_routes::is_supported_theme(value))
+        .unwrap_or_else(|| api::admin_routes::DEFAULT_THEME.to_string());
+    let (theme_tx, _) = tokio::sync::watch::channel(persisted_theme);
+
     let lyrics_svc = Arc::new(LyricsService::new());
     let app_state = AppState {
         config: config.clone(),
@@ -101,6 +107,7 @@ async fn build_app_router(
         http_client: reqwest::Client::builder().build().unwrap_or_default(),
         serenity_cache,
         mobile_auth_pending: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        theme_tx,
     };
 
     Ok((api::create_router(app_state), discord_client))

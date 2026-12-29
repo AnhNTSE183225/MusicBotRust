@@ -71,6 +71,8 @@ async fn build_route_test_state() -> AppState {
         .await
         .expect("seed session");
 
+    let (theme_tx, _) = tokio::sync::watch::channel(crate::api::admin_routes::DEFAULT_THEME.to_string());
+
     AppState {
         config,
         pool,
@@ -80,6 +82,7 @@ async fn build_route_test_state() -> AppState {
         http_client: reqwest::Client::new(),
         serenity_cache,
         mobile_auth_pending: Arc::new(RwLock::new(HashMap::new())),
+        theme_tx,
     }
 }
 

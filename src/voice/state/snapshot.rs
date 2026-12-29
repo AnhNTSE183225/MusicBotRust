@@ -168,6 +168,7 @@ impl GuildMusicState {
                 ai_set_by_avatar: snapshot.ai_set_by_avatar,
             },
             playback_error: snapshot.playback_error,
+            theme: None,
         }
     }
 }

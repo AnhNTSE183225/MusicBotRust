@@ -143,6 +143,8 @@ async fn build_test_state() -> AppState {
     ));
     let lyrics_svc = Arc::new(LyricsService::new());
 
+    let (theme_tx, _) = tokio::sync::watch::channel(crate::api::admin_routes::DEFAULT_THEME.to_string());
+
     AppState {
         config,
         pool,
@@ -152,6 +154,7 @@ async fn build_test_state() -> AppState {
         http_client: reqwest::Client::new(),
         serenity_cache,
         mobile_auth_pending: Arc::new(RwLock::new(HashMap::new())),
+        theme_tx,
     }
 }
 
@@ -342,4 +345,80 @@ async fn global_admin_extractor_blocks_non_admin_youtube_cookies_mutations() {
         .unwrap();
     let del_resp = app.oneshot(del_req).await.unwrap();
     assert_eq!(del_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn global_theme_endpoints_enforce_owner_only_updates_and_persist() {
+    let state = build_test_state().await;
+    seed_session(&state, "tok-regular", "999", "RegularListener", vec![]).await;
+    seed_session(&state, "tok-owner", "1001", "BotOwner", vec![]).await;
+    let pool = state.pool.clone();
+    let mut theme_rx = state.theme_tx.subscribe();
+    let app = create_router(state);
+
+    // Public GET /api/theme works without authentication
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/theme")
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = app.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+
+    // Unauthenticated PUT -> 401
+    let unauth_put = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/admin/theme")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"theme":"newyear"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth_put).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Non-owner PUT -> 403
+    let non_owner_put = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/admin/theme")
+        .header(header::AUTHORIZATION, "Bearer tok-regular")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"theme":"newyear"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(non_owner_put).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Owner PUT invalid theme -> 400
+    let invalid_put = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/admin/theme")
+        .header(header::AUTHORIZATION, "Bearer tok-owner")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"theme":"cyberpunk"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(invalid_put).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Owner PUT valid theme -> 200, persists to SQLite, broadcasts on watch channel
+    let valid_put = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/admin/theme")
+        .header(header::AUTHORIZATION, "Bearer tok-owner")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"theme":"newyear"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(valid_put).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    assert!(theme_rx.has_changed().unwrap_or(false));
+    assert_eq!(theme_rx.borrow_and_update().as_str(), "newyear");
+    let persisted = db::get_bot_setting(&pool, crate::api::admin_routes::ACTIVE_THEME_SETTING_KEY)
+        .await;
+    assert_eq!(persisted.as_deref(), Some("newyear"));
 }

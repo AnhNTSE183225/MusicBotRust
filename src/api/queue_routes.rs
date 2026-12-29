@@ -118,7 +118,8 @@ pub async fn get_queue(
 ) -> Result<impl IntoResponse, ApiRejection> {
     let _ = extract_session(&headers, Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
-    let queue_state = state.voice_mgr.get_queue_state(gid_u64).await;
+    let mut queue_state = state.voice_mgr.get_queue_state(gid_u64).await;
+    queue_state.theme = Some(state.theme_tx.borrow().clone());
     Ok(Json(queue_state))
 }
 
@@ -211,15 +212,18 @@ pub async fn stream_queue(
     let _ = extract_session(&HeaderMap::new(), Some(&q), &state).await?;
     let gid_u64: u64 = guild_id.parse().unwrap_or(0);
     let notifier = state.voice_mgr.subscribe_notify(gid_u64);
+    let mut theme_rx = state.theme_tx.subscribe();
 
     let stream = async_stream::stream! {
         loop {
-            let current_state = state.voice_mgr.get_queue_state(gid_u64).await;
+            let mut current_state = state.voice_mgr.get_queue_state(gid_u64).await;
+            current_state.theme = Some(theme_rx.borrow_and_update().clone());
             if let Ok(json_str) = serde_json::to_string(&current_state) {
                 yield Ok(Event::default().data(json_str));
             }
             tokio::select! {
                 _ = notifier.notified() => {}
+                _ = theme_rx.changed() => {}
                 _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
             }
         }

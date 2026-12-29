@@ -126,6 +126,16 @@ fn load_yaml_config(discord_profile: &str) -> Result<Option<YamlConfig>, Box<dyn
     }
 }
 
+fn require_env_var(name: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let value =
+        env::var(name).map_err(|_| format!("Required environment variable '{name}' is not set"))?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Required environment variable '{name}' must not be empty").into());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn load_discord_credentials(discord_profile: &str) -> (String, String, String) {
     let (primary_prefix, fallback_prefix) = if discord_profile == "DEV" {
         ("DEV_", "")
@@ -213,7 +223,7 @@ impl AppConfig {
         let yaml_config = load_yaml_config(&discord_profile)?;
         let (discord_token, discord_client_id, discord_client_secret) =
             load_discord_credentials(&discord_profile);
-        let admin_user_id = env::var("USER_ID").unwrap_or_else(|_| "368435858950324235".to_string());
+        let admin_user_id = require_env_var("USER_ID")?;
 
         let api_yaml = yaml_config.as_ref().and_then(|y| y.api.as_ref());
         let (host, port, frontend_url, discord_redirect_uri) =
@@ -281,5 +291,12 @@ mod tests {
             assert_eq!(config.discord_redirect_uri, "https://theanh.tail38dac5.ts.net/callback");
             assert_eq!(config.frontend_url, "https://musicbotui.pages.dev");
         }
+    }
+
+    #[test]
+    fn require_env_var_errors_when_missing() {
+        let err = require_env_var("MUSICBOT_DEFINITELY_MISSING_ENV_VAR_TEST")
+            .expect_err("missing env var must fail fast");
+        assert!(err.to_string().contains("MUSICBOT_DEFINITELY_MISSING_ENV_VAR_TEST"));
     }
 }

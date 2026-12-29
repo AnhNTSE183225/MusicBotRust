@@ -13,7 +13,7 @@ use axum::{
     http::{header, Method},
     middleware::{self, Next},
     response::Response,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use reqwest::Client;
@@ -37,6 +37,7 @@ pub struct AppState {
     pub http_client: Client,
     pub serenity_cache: Arc<Cache>,
     pub mobile_auth_pending: Arc<RwLock<HashMap<String, (String, Instant)>>>,
+    pub theme_tx: tokio::sync::watch::Sender<String>,
 }
 
 pub fn create_router(state: AppState) -> Router {
@@ -99,6 +100,9 @@ pub fn create_router(state: AppState) -> Router {
             "/api/admin/youtube-cookies/verify",
             post(admin_routes::verify_youtube_cookies),
         )
+        .route("/api/theme", get(admin_routes::get_active_theme))
+        .route("/api/theme/stream", get(admin_routes::stream_active_theme))
+        .route("/api/admin/theme", put(admin_routes::set_active_theme))
         .layer(cors)
         .layer(middleware::from_fn(track_request_latency))
         .layer(TraceLayer::new_for_http())

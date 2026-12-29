@@ -394,3 +394,35 @@ pub async fn save_autoqueue_config(pool: &SqlitePool, guild_id: &str, cfg: &AIAu
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Global bot settings
+// ---------------------------------------------------------------------------
+
+pub async fn get_bot_setting(pool: &SqlitePool, key: &str) -> Option<String> {
+    let row = sqlx::query("SELECT value FROM bot_settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .ok()??;
+    Some(row.get("value"))
+}
+
+pub async fn set_bot_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+    let now = now_sec();
+    sqlx::query(
+        r#"
+        INSERT INTO bot_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+

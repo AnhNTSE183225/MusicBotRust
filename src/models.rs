@@ -104,6 +104,8 @@ pub struct QueueStateResponse {
     pub ai_auto: AiAutoQueueState,
     #[serde(default)]
     pub playback_error: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +332,7 @@ mod tests {
                 ai_set_by_avatar: None,
             },
             playback_error: None,
+            theme: Some("newyear".to_string()),
         };
         let val = serde_json::to_value(&resp).expect("serialize QueueStateResponse");
         assert_eq!(val["status"], "playing");

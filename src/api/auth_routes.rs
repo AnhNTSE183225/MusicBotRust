@@ -11,7 +11,7 @@ use serde_json::json;
 use serenity::all::{GuildId, UserId};
 use tracing::{debug, error, warn};
 
-use crate::api::auth::{extract_session, is_guild_admin, ApiRejection, AuthQuery};
+use crate::api::auth::{extract_session, is_global_admin, is_guild_admin, ApiRejection, AuthQuery};
 use crate::api::AppState;
 use crate::db;
 use crate::models::{DiscordGuild, DiscordUser, GuildSession, UserSession};
@@ -323,7 +323,11 @@ pub async fn get_me(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiRejection> {
     let session = extract_session(&headers, Some(&q), &state).await?;
-    Ok(Json(json!({ "user": session.user })))
+    let global_admin = is_global_admin(&state, &session.user.id);
+    Ok(Json(json!({
+        "user": session.user,
+        "is_global_admin": global_admin
+    })))
 }
 
 pub async fn logout(
